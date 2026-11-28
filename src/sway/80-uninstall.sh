@@ -279,6 +279,11 @@ sddm_uninstall_restore() {
 	ui_step "reverting the display manager changes"
 
 	rm -f "${SDDM_PROFILE}" 2>/dev/null && ui_dim "removed ${SDDM_PROFILE}"
+	if [[ -f "${SDDM_SERVICE_DROPIN:-/etc/systemd/system/sddm.service.d/10-sway-everforest.conf}" ]]; then
+		rm -f "${SDDM_SERVICE_DROPIN:-/etc/systemd/system/sddm.service.d/10-sway-everforest.conf}" 2>/dev/null || true
+		rmdir "${SDDM_SERVICE_DROPIN_DIR:-/etc/systemd/system/sddm.service.d}" 2>/dev/null || true
+		systemctl daemon-reload >>"${LOG_FILE}" 2>&1 || true
+	fi
 
 	# restore the previous default target, if we changed it
 	if [[ -f "${STATE_DIR}/previous-target" ]]; then

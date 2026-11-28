@@ -5313,7 +5313,11 @@ lib = ctypes.util.find_library("drm")
 if not lib:
     sys.exit(1)
 drm = ctypes.CDLL(lib)
-for path in sorted(glob.glob("/dev/dri/card*")):
+cards = sorted(glob.glob("/dev/dri/card*"))
+display_cards = [
+    c for c in cards if glob.glob(f"/sys/class/drm/{os.path.basename(c)}-*")
+]
+for path in (display_cards or cards):
     try:
         fd = os.open(path, os.O_RDWR)
     except OSError:
@@ -5878,12 +5882,23 @@ SDDM_THEME_DIR="/usr/share/sddm/themes/${SDDM_THEME_NAME}"
 SDDM_CONF="/etc/sddm.conf"
 SDDM_CONF_D="/etc/sddm.conf.d"
 SDDM_PROFILE="/etc/sddm.conf.d/10-sway-everforest.conf"
+SDDM_SERVICE_DROPIN_DIR="/etc/systemd/system/sddm.service.d"
+SDDM_SERVICE_DROPIN="${SDDM_SERVICE_DROPIN_DIR}/10-sway-everforest.conf"
 SDDM_XSESSION_WRAPPER="/usr/local/bin/sway-everforest-session"
 
-# Qt6 QML modules imported by SilentSDDM's Main.qml and components/.
-# Missing any one of them makes the greeter fall back to a black screen.
+# Qt6 QML + Wayland + Mesa runtime modules required by SilentSDDM and the
+# weston kiosk greeter. Because apt_install uses --no-install-recommends,
+# Recommends like qt6-wayland (from libqt6gui6) and libgl1-mesa-dri (from
+# weston) are skipped unless listed explicitly here; missing either causes
+# sddm-greeter-qt6 or weston to abort on boot with a black screen and blinking
+# cursor.
 PKGS_SDDM=(
 	sddm
+	weston
+	qt6-wayland
+	qt6-qpa-plugins
+	libgl1-mesa-dri
+	libegl-mesa0
 	qml6-module-qtquick
 	qml6-module-qtquick-controls
 	qml6-module-qtquick-layouts
@@ -5893,6 +5908,7 @@ PKGS_SDDM=(
 	qml6-module-qtquick-effects
 	qml6-module-qtquick-particles
 	qml6-module-qtqml-workerscript
+	qml6-module-qtqml-models
 	qml6-module-qt-labs-platform
 	qml6-module-qtmultimedia
 	qml6-module-qtquick-virtualkeyboard
@@ -5998,8 +6014,15 @@ lib = ctypes.util.find_library("drm")
 if not lib:
     sys.exit(1)
 drm = ctypes.CDLL(lib)
-# DRM_CLIENT_CAP_ATOMIC = 3; check all DRM cards (card0 may not be the display GPU)
-for path in sorted(glob.glob("/dev/dri/card*")):
+cards = sorted(glob.glob("/dev/dri/card*"))
+# Prefer DRM devices that actually expose display connectors (cardN-*), so a
+# headless 3D/compute GPU cannot mask a display GPU that lacks atomic KMS.
+display_cards = [
+    c for c in cards if glob.glob(f"/sys/class/drm/{os.path.basename(c)}-*")
+]
+probe = display_cards or cards
+# DRM_CLIENT_CAP_ATOMIC = 3
+for path in probe:
     try:
         fd = os.open(path, os.O_RDWR)
     except OSError:
@@ -6013,28 +6036,54 @@ sys.exit(1)
 PYEOF
 }
 
+sddm_has_qt6_wayland() {
+	local f
+	for f in \
+		/usr/lib/*/qt6/plugins/platforms/libqwayland*.so \
+		/usr/lib/qt6/plugins/platforms/libqwayland*.so; do
+		[[ -f "${f}" ]] && return 0
+	done
+	return 1
+}
+
+sddm_has_dri() {
+	local f
+	for f in \
+		/usr/lib/*/dri/*_dri.so \
+		/usr/lib/dri/*_dri.so \
+		/usr/lib/*/libEGL_nvidia.so*; do
+		[[ -f "${f}" ]] && return 0
+	done
+	return 1
+}
+
 sddm_write_profile() {
 	# A drop-in under /etc/sddm.conf.d/ is used instead of editing
 	# /etc/sddm.conf, so the distribution's own file stays untouched and
 	# uninstalling is a plain file removal.
 	install -d "${SDDM_CONF_D}"
 
-	# Pick the greeter backend by what the GPU can actually do.
-	#
-	# Choosing Wayland unconditionally would leave a machine without DRM
-	# atomic modesetting at a flashing cursor: weston refuses to start and SDDM
-	# does not fall back to X11 on its own. Falling back here keeps the login
-	# screen working, at the cost of the X server's memory.
-	local greeter_backend greeter_compositor
-	if sddm_gpu_has_atomic; then
-		greeter_backend="wayland"
-		greeter_compositor="weston --shell=kiosk --idle-time=0"
-		ui_dim "greeter backend: wayland (GPU has DRM atomic modesetting)"
-	else
-		greeter_backend="x11"
-		greeter_compositor=""
-		ui_warn "greeter backend: x11 (GPU lacks DRM atomic modesetting)"
+	# Wayland greeter only - NO silent X11 fallback.
+	# If any requirement is missing, report the exact reason and abort the
+	# install rather than silently switching to Xorg or leaving a broken login
+	# screen that boots to a black screen with a blinking cursor.
+	local -a missing=()
+	have weston          || missing+=("weston is not installed")
+	sddm_has_qt6_wayland || missing+=("Qt6 Wayland platform plugin (qt6-wayland) is missing")
+	sddm_has_dri         || missing+=("Mesa/EGL DRI drivers (libgl1-mesa-dri) are missing")
+	sddm_gpu_has_atomic  || missing+=("display GPU lacks DRM atomic modesetting (on AMD CIK, run: sudo sway-everforest-fix-grub --apply)")
+
+	if [[ ${#missing[@]} -gt 0 ]]; then
+		local reason
+		ui_err "cannot configure SDDM Wayland greeter (refusing to fall back to X11):"
+		for reason in "${missing[@]}"; do
+			ui_err "  - ${reason}"
+		done
+		return 1
 	fi
+
+	ui_dim "greeter backend: wayland (weston kiosk + DRM atomic + qt6-wayland)"
+
 	if [[ -f "${SDDM_PROFILE}" ]]; then
 		backup_path "${SDDM_PROFILE}"
 	fi
@@ -6045,25 +6094,14 @@ sddm_write_profile() {
 [General]
 InputMethod=qtvirtualkeyboard
 GreeterEnvironment=QML2_IMPORT_PATH=${SDDM_THEME_DIR}/components/,QT_IM_MODULE=qtvirtualkeyboard
-
-# Greeter on a Wayland backend instead of X11.
-#
-# The X11 greeter costs an X server (~90 MB) plus the Qt greeter (~206 MB), and
-# both stay resident for the whole login session - measured at 307 MB total.
-# A Wayland greeter runs inside a kiosk-mode weston that exits once the session
-# starts, leaving only sddm itself and its helper (~21 MB). That is a 93%
-# reduction and the single biggest memory win in this rice.
-#
-# It needs DRM atomic modesetting, because weston 16 refuses to start without
-# it. On AMD Kaveri that means amdgpu with Display Core forced on; see the
-# kernel-parameter note in the GPU step. With the default radeon driver weston
-# dies with "Kernel DRM KMS does not support DRM_CLIENT_CAP_ATOMIC" and SDDM
-# has no fallback, so the screen stops at a flashing cursor.
-DisplayServer=${greeter_backend}
-CompositorCommand=${greeter_compositor}
+DisplayServer=wayland
 
 [Theme]
 Current=${SDDM_THEME_NAME}
+
+[Wayland]
+# CompositorCommand lives under [Wayland] (SDDM ignores it under [General]).
+CompositorCommand=weston --shell=kiosk --idle-time=0
 
 [Users]
 # Sway sessions read the user's environment, so the greeter must hand it
@@ -6150,6 +6188,33 @@ EOF
 	return 0
 }
 
+sddm_write_service_dropin() {
+	# Wait for udev/DRM device initialization and plymouth handoff before SDDM
+	# launches weston or Xorg. Stock sddm.service has neither After=udev-settle
+	# nor After=plymouth-quit, so on fast boots SDDM can race ahead of
+	# amdgpu/i915/nvidia creating /dev/dri/card*, fail weston, hit systemd's
+	# 5-restart burst limit within 5s, and leave tty1 on a black screen with a
+	# blinking cursor.
+	install -d "${SDDM_SERVICE_DROPIN_DIR}"
+	if [[ -f "${SDDM_SERVICE_DROPIN}" ]]; then
+		backup_path "${SDDM_SERVICE_DROPIN}"
+	fi
+	cat >"${SDDM_SERVICE_DROPIN}" <<'EOF'
+# Generated by the Sway Everforest installer.
+# Ensures DRM/KMS devices and plymouth finish initializing before SDDM starts.
+[Unit]
+After=systemd-udev-settle.service plymouth-quit.service plymouth-quit-wait.service
+Wants=systemd-udev-settle.service
+StartLimitIntervalSec=0
+
+[Service]
+RestartSec=2s
+EOF
+	chmod 644 "${SDDM_SERVICE_DROPIN}"
+	register_file "${SDDM_SERVICE_DROPIN}"
+	return 0
+}
+
 sddm_enable_service() {
 	ui_step "enabling SDDM as the default display manager"
 	# A minimal install boots into multi-user.target; the greeter only
@@ -6158,10 +6223,23 @@ sddm_enable_service() {
 		ui_warn "could not set graphical.target as the default"
 	}
 
+	# Disable any other display manager so two DMs cannot fight over VT1.
+	local other_dm
+	for other_dm in gdm gdm3 lightdm lxdm slim xdm greetd; do
+		if systemctl is-enabled "${other_dm}.service" >/dev/null 2>&1; then
+			systemctl disable "${other_dm}.service" >>"${LOG_FILE}" 2>&1 || true
+			ui_dim "disabled conflicting display manager: ${other_dm}.service"
+		fi
+	done
+
+	sddm_write_service_dropin
+
 	# display-manager.service is a single alias: if another greeter (lightdm,
 	# gdm3, ...) owns it, `systemctl enable sddm` refuses to overwrite it.
 	# Point the alias at SDDM explicitly so SDDM really is the one that starts.
 	local dm_link="/etc/systemd/system/display-manager.service"
+	local sddm_unit="/usr/lib/systemd/system/sddm.service"
+	[[ -f "${sddm_unit}" ]] || sddm_unit="/lib/systemd/system/sddm.service"
 	if [[ -L "${dm_link}" || -e "${dm_link}" ]]; then
 		local target
 		target="$(readlink -f "${dm_link}" 2>/dev/null || true)"
@@ -6169,7 +6247,7 @@ sddm_enable_service() {
 			ui_dim "replacing the current display-manager.service (${target##*/})"
 		fi
 	fi
-	ln -sfn /lib/systemd/system/sddm.service "${dm_link}" || {
+	ln -sfn "${sddm_unit}" "${dm_link}" || {
 		ui_warn "could not point display-manager.service at SDDM"
 	}
 	systemctl daemon-reload >>"${LOG_FILE}" 2>&1 || true
@@ -6300,33 +6378,51 @@ sddm_verify() {
 	if [[ "${prof_theme}" == "${SDDM_THEME_NAME}" ]]; then
 		if ! sddm_theme_ok; then
 			ui_err "the theme is not readable by the sddm user"; ok=0
+		elif ! sddm_theme_loadable; then
+			ui_err "the SilentSDDM theme is missing required QML modules"; ok=0
 		fi
 	fi
 
-	# A Wayland greeter is nothing but a weston kiosk running the QML theme. If
-	# weston is missing the compositor command cannot start, SDDM has no
-	# fallback of its own, and the screen stops at a flashing cursor with the
-	# greeter never appearing - exactly what a broken CompositorCommand looks
-	# like from the outside.
+	# A Wayland greeter is nothing but a weston kiosk running the QML theme.
+	# Verify weston, the Qt6 Wayland platform plugin, Mesa/EGL DRI drivers,
+	# and [Wayland] CompositorCommand.
 	local prof_backend prof_comp
-	# Strip only the leading "Key=" - splitting on every '=' would cut the
-	# command at "--shell=kiosk" and leave "weston --shell".
-	prof_backend="$(sed -n 's/^DisplayServer=//p' "${SDDM_PROFILE}" 2>/dev/null | head -1)"
-	prof_comp="$(sed -n 's/^CompositorCommand=//p' "${SDDM_PROFILE}" 2>/dev/null | head -1)"
-	if [[ "${prof_backend}" == "wayland" ]]; then
+	prof_backend="$(awk -F= '/^\[General\]/{s=1;next} /^\[/{s=0} s&&/^DisplayServer=/{sub(/^[^=]*=/,"");print;exit}' "${SDDM_PROFILE}" 2>/dev/null)"
+	prof_comp="$(awk -F= '/^\[Wayland\]/{s=1;next} /^\[/{s=0} s&&/^CompositorCommand=/{sub(/^[^=]*=/,"");print;exit}' "${SDDM_PROFILE}" 2>/dev/null)"
+	if [[ "${prof_backend}" != "wayland" ]]; then
+		ui_err "SDDM DisplayServer is '${prof_backend:-unset}', expected 'wayland'"
+		ok=0
+	else
 		if ! have weston; then
 			ui_err "the greeter is set to a Wayland backend but weston is missing"
-			ui_err "  fix: apt install weston, or set DisplayServer=x11 in ${SDDM_PROFILE}"
 			ok=0
 		else
-			# The first word of the command has to be runnable.
 			local comp_bin="${prof_comp%% *}"
 			if [[ -n "${comp_bin}" ]] && ! have "${comp_bin}"; then
 				ui_err "CompositorCommand names '${comp_bin}', which is not installed"
 				ok=0
 			fi
 		fi
+		if ! sddm_has_qt6_wayland; then
+			ui_err "DisplayServer=wayland requires qt6-wayland (libqwayland*.so missing)"
+			ok=0
+		fi
+		if ! sddm_has_dri; then
+			ui_err "DisplayServer=wayland requires Mesa/EGL DRI drivers (libgl1-mesa-dri missing)"
+			ok=0
+		fi
 	fi
+
+	# Warn if a lexicographically later drop-in overrides DisplayServer=.
+	local conf base prof_base
+	prof_base="$(basename "${SDDM_PROFILE}")"
+	for conf in "${SDDM_CONF_D}"/*.conf; do
+		[[ -f "${conf}" ]] || continue
+		base="$(basename "${conf}")"
+		if [[ "${base}" > "${prof_base}" ]] && grep -q '^DisplayServer=' "${conf}" 2>/dev/null; then
+			ui_warn "higher-priority drop-in ${conf} overrides DisplayServer="
+		fi
+	done
 
 	if ! systemctl is-enabled sddm.service >/dev/null 2>&1; then
 		ui_err "sddm.service is not enabled"; ok=0
@@ -6397,10 +6493,10 @@ sddm_install() {
 		session_install >/dev/null 2>&1 || true
 	fi
 
-	sddm_enable_service
-	sddm_ensure_pam_systemd || true
+	sddm_enable_service || return 1
+	sddm_ensure_pam_systemd || return 1
 	ui_rule
-	sddm_verify || ui_warn "SDDM is installed but some checks failed (see above)"
+	sddm_verify || return 1
 	return 0
 }
 
@@ -6690,6 +6786,11 @@ sddm_uninstall_restore() {
 	ui_step "reverting the display manager changes"
 
 	rm -f "${SDDM_PROFILE}" 2>/dev/null && ui_dim "removed ${SDDM_PROFILE}"
+	if [[ -f "${SDDM_SERVICE_DROPIN:-/etc/systemd/system/sddm.service.d/10-sway-everforest.conf}" ]]; then
+		rm -f "${SDDM_SERVICE_DROPIN:-/etc/systemd/system/sddm.service.d/10-sway-everforest.conf}" 2>/dev/null || true
+		rmdir "${SDDM_SERVICE_DROPIN_DIR:-/etc/systemd/system/sddm.service.d}" 2>/dev/null || true
+		systemctl daemon-reload >>"${LOG_FILE}" 2>&1 || true
+	fi
 
 	# restore the previous default target, if we changed it
 	if [[ -f "${STATE_DIR}/previous-target" ]]; then
@@ -7138,7 +7239,7 @@ install_flow() {
 		fi
 	fi
 
-	if [[ ${SDDM} -eq 1 ]]; then sddm_install || ui_warn "the display manager could not be configured"; fi
+	if [[ ${SDDM} -eq 1 ]]; then sddm_install || die "SDDM Wayland greeter setup failed; aborting"; fi
 	if [[ ${SHELLFX} -eq 1 ]]; then
 		if [[ ${OPT_DRY_RUN} -eq 1 ]]; then
 			ui_dim "would install /usr/local/bin/mf and the Everforest bash prompt"

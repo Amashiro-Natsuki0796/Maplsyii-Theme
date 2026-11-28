@@ -1890,7 +1890,11 @@ lib = ctypes.util.find_library("drm")
 if not lib:
     sys.exit(1)
 drm = ctypes.CDLL(lib)
-for path in sorted(glob.glob("/dev/dri/card*")):
+cards = sorted(glob.glob("/dev/dri/card*"))
+display_cards = [
+    c for c in cards if glob.glob(f"/sys/class/drm/{os.path.basename(c)}-*")
+]
+for path in (display_cards or cards):
     try:
         fd = os.open(path, os.O_RDWR)
     except OSError:

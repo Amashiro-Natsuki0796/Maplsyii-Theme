@@ -221,7 +221,7 @@ install_flow() {
 		fi
 	fi
 
-	if [[ ${SDDM} -eq 1 ]]; then sddm_install || ui_warn "the display manager could not be configured"; fi
+	if [[ ${SDDM} -eq 1 ]]; then sddm_install || die "SDDM Wayland greeter setup failed; aborting"; fi
 	if [[ ${SHELLFX} -eq 1 ]]; then
 		if [[ ${OPT_DRY_RUN} -eq 1 ]]; then
 			ui_dim "would install /usr/local/bin/mf and the Everforest bash prompt"
