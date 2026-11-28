@@ -52,32 +52,13 @@ input type:touchpad {
 }
 # Touchscreen.
 #
-# A touch panel is an absolute pointer: libinput turns a finger into button
-# presses and motion, and that is the whole model. There is no gesture layer.
-#
-# Only two of the input options do anything here, and it is worth saying why the
-# obvious ones are absent:
-#
-#   tap / tap_button_map   These are *touchpad* features. sway applies them
-#                          through libinput_device_config_tap_*, which refuses
-#                          any device whose tap finger count is 0 - and a
-#                          touchscreen's is 0. Writing them here looks correct
-#                          and silently does nothing, which is worse than
-#                          leaving them out: a single finger tap already sends
-#                          the left button without any configuration, so a
-#                          working tap makes the config look like it took
-#                          effect when it never ran. Two-finger "right click"
-#                          does not exist on a touch panel for the same reason.
-#
-#   natural_scroll         A touchscreen does not scroll. Its events are pointer
-#                          motion, so there is nothing for this to reverse.
-#
-# What is left is dragging: holding a finger and moving drives a button-down
-# drag, and drag_lock keeps it going when the finger is lifted and put back
-# down within the timeout. Both are genuine touch-panel options.
+# Sway delivers native Wayland wl_touch events to clients that bind wl_touch
+# (including i3-everforest-bar-wl, where short tap = left click and 500ms long
+# press = right click for IME/OSK config, WiFi details, region screenshot, etc.).
+# Touchpad tap options (tap, drag, drag_lock, natural_scroll) do not apply to
+# direct touchscreens in libinput; only explicit event enablement belongs here.
 input type:touch {
-    drag enabled
-    drag_lock enabled
+    events enabled
 }
 input type:keyboard {
     xkb_options ctrl:nocaps
@@ -111,6 +92,7 @@ bindsym $mod+e exec $files
 bindsym $mod+q kill
 bindsym $mod+Shift+c reload
 bindsym $mod+Shift+e exec sway-everforest-powermenu
+bindsym $mod+Shift+k exec --no-startup-id sway-everforest-osk
 bindsym $mod+Shift+q exec swaynag -t warning -m 'Exit sway?' -B 'Yes, exit sway' 'swaymsg exit'
 
 ### Screenshots
@@ -405,7 +387,6 @@ toolbar=newtab;navigation;home;
 show_statusbar=1
 pathbar_mode_buttons=0
 PCMANFM
-	register_file "${dir}/pcmanfm.conf"
 
 	# Sidebar bookmarks: ~/.config/gtk-3.0/bookmarks, one entry per line as
 	# "URI [Label]".
@@ -525,6 +506,52 @@ clipboard-paste=Control+Shift+v
 primary-paste=Shift+Insert
 spawn-terminal=Control+Shift+n
 FOOT
+
+	foot_hide_extra_entries
+}
+
+# Hide the foot server/client launcher entries.
+#
+# The foot package ships three .desktop files: foot, foot-server and
+# footclient. Only the first one starts a terminal on its own - the other two
+# are halves of the server mode this rice does not use, and picking either from
+# the menu does nothing visible (foot-server just sits in the background,
+# footclient fails because no server is running).
+#
+# The packaged files stay untouched and are overridden in the user's own
+# applications directory with NoDisplay=true, which is the supported way to
+# hide an entry: dpkg keeps owning the originals, and deleting these overrides
+# brings the entries back.
+foot_hide_extra_entries() {
+	[[ ${OPT_DRY_RUN} -eq 1 ]] && {
+		ui_dim "would hide the foot-server and footclient launcher entries"
+		return 0
+	}
+
+	local apps="${HOME_DIR}/.local/share/applications"
+	local name src dst hidden=0
+
+	for name in foot-server footclient; do
+		src="/usr/share/applications/${name}.desktop"
+		[[ -f "${src}" ]] || continue
+		dst="${apps}/${name}.desktop"
+
+		install -d "${apps}" 2>/dev/null || return 0
+		# Copy the original and add the key, so the entry still carries its
+		# real Name/Exec if the user ever removes the NoDisplay line.
+		grep -v '^NoDisplay=' "${src}" >"${dst}" 2>/dev/null || continue
+		printf 'NoDisplay=true\n' >>"${dst}"
+		chown_user "${dst}" 2>/dev/null || true
+		register_file "${dst}"
+		hidden=$((hidden + 1))
+	done
+
+	if [[ ${hidden} -gt 0 ]]; then
+		command -v update-desktop-database >/dev/null 2>&1 &&
+			update-desktop-database "${apps}" >>"${LOG_FILE}" 2>&1 || true
+		ui_ok "hid ${hidden} unused foot launcher entry/entries"
+	fi
+	return 0
 }
 
 

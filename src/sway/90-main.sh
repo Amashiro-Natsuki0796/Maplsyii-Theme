@@ -117,10 +117,10 @@ parse_args() {
 		--opacity=*) BAR_OPACITY="${1#*=}" ;;
 		--only-sddm) CORE=0 APPS=0 GTK_THEME=0 ICONS=0 WALLPAPER=0 SESSION=0 SHELLFX=0 DOTS=0 SDDM=1 ;;
 		--no-core) CORE=0 ;;
-		--only-dots) CORE=0 APPS=0 GTK_THEME=0 ICONS=0 WALLPAPER=0 SESSION=0 SHELLFX=0 DOTS=1 ;;
-		--only-theme) CORE=0 APPS=0 GTK_THEME=1 ICONS=1 WALLPAPER=0 SESSION=0 SHELLFX=0 DOTS=0 ;;
-		--only-shell) CORE=0 APPS=0 GTK_THEME=0 ICONS=0 WALLPAPER=0 SESSION=0 SHELLFX=1 DOTS=0 ;;
-		--only-wallpaper) CORE=0 APPS=0 GTK_THEME=0 ICONS=0 WALLPAPER=1 SESSION=0 SHELLFX=0 DOTS=0 ;;
+		--only-dots) CORE=0 APPS=0 GTK_THEME=0 ICONS=0 WALLPAPER=0 SESSION=0 SHELLFX=0 SDDM=0 DOTS=1 ;;
+		--only-theme) CORE=0 APPS=0 GTK_THEME=1 ICONS=1 WALLPAPER=0 SESSION=0 SHELLFX=0 SDDM=0 DOTS=0 ;;
+		--only-shell) CORE=0 APPS=0 GTK_THEME=0 ICONS=0 WALLPAPER=0 SESSION=0 SDDM=0 SHELLFX=1 DOTS=0 ;;
+		--only-wallpaper) CORE=0 APPS=0 GTK_THEME=0 ICONS=0 WALLPAPER=1 SESSION=0 SHELLFX=0 SDDM=0 DOTS=0 ;;
 		--extract-assets) shift; DEST="${1:-./sway-everforest-assets}"; KEEP_TMP=1; extract_assets "${DEST}"; exit 0 ;;
 		--list) list_components; exit 0 ;;
 		-h | --help) usage; exit 0 ;;
@@ -156,7 +156,7 @@ install_flow() {
 	ui_line "components  : $(selected_list)"
 	ui_rule
 
-	if [[ ${CORE} -eq 1 || ${APPS} -eq 1 || ${ICONS} -eq 1 || ${GTK_THEME} -eq 1 || ${SDDM} -eq 1 ]]; then
+	if [[ ${CORE} -eq 1 || ${APPS} -eq 1 || ${ICONS} -eq 1 || ${GTK_THEME} -eq 1 || ${DOTS} -eq 1 || ${SDDM} -eq 1 ]]; then
 		install_packages
 	fi
 
@@ -224,10 +224,10 @@ install_flow() {
 	if [[ ${SDDM} -eq 1 ]]; then sddm_install || ui_warn "the display manager could not be configured"; fi
 	if [[ ${SHELLFX} -eq 1 ]]; then
 		if [[ ${OPT_DRY_RUN} -eq 1 ]]; then
-			ui_dim "would install /usr/local/bin/mf, the bar stats helper and the bash prompt"
+			ui_dim "would install /usr/local/bin/mf and the Everforest bash prompt"
 		else
-			write_mf; write_stats; write_volume; write_brightness; write_sysinfo
-			write_bar_actions; write_picker; write_bash_extras
+			write_mf
+			write_bash_extras
 		fi
 	fi
 
@@ -339,6 +339,23 @@ validate_install() {
 			ui_ok "bar opacity file is valid"
 		else
 			ui_warn "bar opacity file has no usable opacity= line"
+		fi
+	fi
+
+	# Audio: the PulseAudio protocol has to have a server behind it.
+	#
+	# pipewire answers its own native protocol; pavucontrol, pactl and every
+	# volume slider in the bar speak PulseAudio. pipewire-pulse is the piece
+	# that bridges them, and it is a separate package that does not come in as
+	# a dependency - without it the volume control window never gets past
+	# "establishing connection to PulseAudio" and no error is shown anywhere.
+	if [[ ${CORE} -eq 1 ]]; then
+		if dpkg-query -W -f='${Status}' pipewire-pulse 2>/dev/null |
+			grep -q "ok installed"; then
+			ui_ok "PulseAudio bridge present (pipewire-pulse)"
+		else
+			ui_err "pipewire-pulse is missing: the volume control will not connect"
+			ok=0
 		fi
 	fi
 

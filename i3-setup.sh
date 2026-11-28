@@ -853,7 +853,13 @@ PKGS_CORE=(
 	rofi dunst feh xwallpaper picom
 	# desktop plumbing
 	dbus dbus-user-session libpam-systemd polkitd lxpolkit brightnessctl playerctl
-	network-manager pipewire wireplumber pulseaudio-utils
+	# pipewire-pulse answers the PulseAudio protocol. Without it pavucontrol
+	# and the bar's volume control sit on "establishing connection to
+	# PulseAudio" forever: pipewire speaks its own protocol only, the client
+	# waits silently, and no error is shown. It is not a dependency of
+	# pipewire, so --no-install-recommends never brings it in.
+	network-manager pipewire pipewire-pulse wireplumber pulseaudio-utils
+	pipewire-alsa libspa-0.2-jack
 	fonts-jetbrains-mono fonts-font-awesome fonts-dejavu-core fonts-noto-color-emoji
 	adwaita-icon-theme libglib2.0-bin gsettings-desktop-schemas xdg-user-dirs
 	gtk2-engines-murrine gnome-themes-extra librsvg2-common libgtk-3-bin
@@ -7302,6 +7308,20 @@ validate_install() {
 				printf '%s\n' "${real_errors}" | sed 's/^/      /'
 				ok=0
 			fi
+		fi
+	fi
+
+	# Audio: pavucontrol and the bar's volume slider speak PulseAudio, and
+	# pipewire speaks its own protocol. pipewire-pulse is the bridge between
+	# them; without it the volume window waits on "establishing connection to
+	# PulseAudio" forever without reporting an error anywhere.
+	if [[ ${CORE} -eq 1 ]]; then
+		if dpkg-query -W -f='${Status}' pipewire-pulse 2>/dev/null |
+			grep -q "ok installed"; then
+			ui_ok "PulseAudio bridge present (pipewire-pulse)"
+		else
+			ui_err "pipewire-pulse is missing: the volume control will not connect"
+			ok=0
 		fi
 	fi
 

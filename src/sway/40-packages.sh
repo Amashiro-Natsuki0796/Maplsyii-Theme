@@ -8,7 +8,18 @@ PKGS_CORE=(
 	sway foot wofi swaybg swayidle swaylock mako-notifier weston
 	grim slurp wl-clipboard xwayland xdg-desktop-portal-wlr xdg-desktop-portal-gtk
 	dbus dbus-x11 dbus-user-session libpam-systemd polkitd lxpolkit brightnessctl playerctl
-	network-manager pipewire wireplumber pulseaudio-utils
+	# pipewire-pulse is what answers the PulseAudio protocol. Without it
+	# pavucontrol sits on "establishing connection to PulseAudio" forever: the
+	# client looks for a server speaking that protocol, pipewire alone does not,
+	# and nothing reports an error - it simply waits.
+	#
+	# `pipewire` does not depend on it (not even as a Recommends that
+	# --no-install-recommends would honour), so it has to be named explicitly.
+	# The ALSA and JACK pieces are here for the same reason: they are separate
+	# packages, and a program using either of those APIs is just as silent when
+	# they are absent.
+	network-manager pipewire pipewire-pulse wireplumber pulseaudio-utils
+	pipewire-alsa libspa-0.2-jack
 	fonts-jetbrains-mono fonts-font-awesome fonts-dejavu-core fonts-noto-color-emoji
 	adwaita-icon-theme libglib2.0-bin gsettings-desktop-schemas xdg-user-dirs
 	gtk2-engines-murrine gnome-themes-extra librsvg2-common libgtk-3-bin
@@ -55,7 +66,9 @@ PKGS_FILEMANAGER_DEPS=(
 
 PKGS_BAR_DEPS=(
 	pavucontrol    # volume / microphone pill
-	wlogout        # power pill
+	python3-gi     # sway-everforest-powermenu-ui (GTK3 power overlay)
+	gir1.2-gtk-3.0 # GTK3 typelib for sway-everforest-powermenu-ui
+	wlogout        # kept for compatibility
 	wofi           # launcher pill (also in core, kept here for clarity)
 	network-manager-gnome  # nm-connection-editor, right-click on the network pill
 )
@@ -306,7 +319,13 @@ swayfx_build_deps_install() {
 		return 0
 	fi
 
-	ui_dim "  installing ${#need[@]} build package(s)"
+	# This is the slow step, not the compile: pulling the Qt-free but still
+	# sizeable -dev set plus the sid copies of wlroots and scenefx takes a
+	# minute or two on a warm cache and considerably longer on a cold one.
+	# Saying so up front stops it looking like the installer has hung, which is
+	# what "compiling (this takes a few minutes)" used to imply when the actual
+	# compile is the fast part.
+	ui_dim "  installing ${#need[@]} build package(s) - this is the slowest step"
 	apt_update_once
 	if ! apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confdef \
 		-o Dpkg::Options::=--force-confold "${need[@]}" >>"${LOG_FILE}" 2>&1; then
@@ -441,14 +460,34 @@ swayfx_install() {
 		return 1
 	fi
 
-	ui_dim "configuring"
-	if ! (cd "${src}" && meson setup build -Dprefix=/usr -Dwerror=false) >>"${LOG_FILE}" 2>&1; then
+	# Build a release binary, not meson's default debug one.
+	#
+	# Without --buildtype the compile uses optimisation=0 and keeps all debug
+	# symbols: measured on this machine that produces a 6.0 MB compositor
+	# instead of a 0.8 MB one, and the compositor is the single hottest process
+	# on the desktop. The build itself takes ~10s longer at -O2, which is a one
+	# time cost paid during install and repaid on every frame afterwards.
+	#
+	# b_ndebug=true drops the assert() calls, which is what upstream ships.
+	ui_dim "configuring (release build)"
+	if ! (cd "${src}" && meson setup build -Dprefix=/usr -Dwerror=false \
+		--buildtype=release -Db_ndebug=true) >>"${LOG_FILE}" 2>&1; then
 		ui_err "meson setup failed for swayfx (see ${LOG_FILE})"
 		return 1
 	fi
 
-	ui_dim "compiling (this takes a few minutes)"
-	if ! (cd "${src}" && ninja -C build) >>"${LOG_FILE}" 2>&1; then
+	# Compile in parallel, explicitly.
+	#
+	# ninja already defaults to nproc+2 jobs, so the cores were not being left
+	# idle - but the message said "a few minutes" while the compile takes about
+	# twenty seconds on a four-core machine, which made a healthy build look
+	# stuck. Saying the job count and the real order of magnitude keeps the
+	# progress honest, and -j is passed so the parallelism does not depend on
+	# ninja's default changing between versions.
+	local jobs
+	jobs="$(nproc 2>/dev/null || echo 2)"
+	ui_dim "compiling with ${jobs} parallel job(s) (about 30 seconds on a modern CPU, longer on older hardware)"
+	if ! (cd "${src}" && ninja -C build -j "${jobs}") >>"${LOG_FILE}" 2>&1; then
 		ui_err "the swayfx build failed (see ${LOG_FILE})"
 		return 1
 	fi
@@ -457,7 +496,18 @@ swayfx_install() {
 	# outright rather than reverting to stock sway, so there would be nothing to
 	# restore it for. Reinstalling the sway package brings the distro binary
 	# back if it is ever wanted.
-	if ! install -m 755 "${src}/build/sway/sway" /usr/bin/sway; then
+	# Strip the symbol table before installing.
+	#
+	# b_ndebug only removes asserts; the symbol names a release build still
+	# carries cost about 15% of the file (0.76 MB -> 0.65 MB measured) and are
+	# of no use to anyone who is not running a debugger against the package.
+	# The failure is not fatal: an unstripped binary works exactly the same.
+	local bin="${src}/build/sway/sway"
+	if command -v strip >/dev/null 2>&1; then
+		strip --strip-unneeded "${bin}" 2>/dev/null || true
+	fi
+
+	if ! install -m 755 "${bin}" /usr/bin/sway; then
 		ui_err "could not install the swayfx binary"
 		return 1
 	fi
@@ -615,64 +665,162 @@ FCHOTKEY
 	return 0
 }
 
-# Zen Browser ships as a tarball on GitHub. There is no apt package, and the
-# RPM/Flatpak routes are not what the user asked for, so fetch the release,
-# unpack it under /opt and add a desktop entry.
+# Zen Browser ships as an official Linux tarball on GitHub Releases.
+#
+# Installing directly from the official release archive (the same URL used by
+# https://updates.zen-browser.app/install.sh) into the exact same layout
+# (~/.tarball-installations/zen, ~/.local/bin/zen, ~/.local/share/applications/zen.desktop)
+# avoids several failure modes in the upstream shell wrapper:
+#   - `mkdir` without `-p` failing on fresh accounts;
+#   - `curl -L` without `--fail` / `--retry` silently downloading HTML error pages;
+#   - extracting ~460 MB inside `/tmp` (which overflows small tmpfs partitions);
+#   - leaking `/tmp/zen.*` temp files on error;
+#   - `Permission denied` when ~/.local was previously created as root.
 install_zen_browser() {
 	if [[ ${OPT_DRY_RUN} -eq 1 ]]; then
-		ui_dim "would run the official Zen installer"
+		ui_dim "would download and install Zen Browser into ${HOME_DIR}/.tarball-installations/zen"
 		return 0
 	fi
 
-	ui_step "installing Zen Browser (official installer)"
-	local script="${TMPWORK}/zen-install.sh"
+	local raw_arch zen_arch
+	raw_arch="$(uname -m)"
+	case "${raw_arch}" in
+	x86_64)        zen_arch="x86_64" ;;
+	aarch64|arm64) zen_arch="aarch64" ;;
+	*)
+		ui_warn "Zen Browser does not ship builds for architecture '${raw_arch}'"
+		return 1
+		;;
+	esac
 
-	# Zen publishes its own installer; using it means the layout stays whatever
-	# upstream decides instead of us guessing at paths.
-	if ! curl -fsSL --max-time 60 --retry 2 \
-		https://updates.zen-browser.app/install.sh -o "${script}" 2>/dev/null; then
-		ui_warn "could not download the Zen installer"
-		ui_dim "install it manually: curl -fsSL https://updates.zen-browser.app/install.sh | bash"
+	# Ensure extraction tools exist even if --no-core was used.
+	local -a need_tools=()
+	have curl || need_tools+=(curl ca-certificates)
+	have tar  || need_tools+=(tar)
+	have xz   || need_tools+=(xz-utils)
+	if [[ ${#need_tools[@]} -gt 0 ]]; then
+		apt_install "zen deps" "${need_tools[@]}" || {
+			ui_warn "could not install curl/tar/xz required for Zen Browser"
+			return 1
+		}
+	fi
+
+	# Ensure every parent directory under $HOME is owned by TARGET_USER so
+	# as_user operations never hit Permission denied.
+	local base_dir="${HOME_DIR}/.tarball-installations"
+	local app_dir="${base_dir}/zen"
+	local bin_dir="${HOME_DIR}/.local/bin"
+	local apps_dir="${HOME_DIR}/.local/share/applications"
+	local d
+	for d in \
+		"${HOME_DIR}/.local" \
+		"${bin_dir}" \
+		"${HOME_DIR}/.local/share" \
+		"${apps_dir}" \
+		"${base_dir}"; do
+		if [[ ! -d "${d}" ]]; then
+			install -d -o "${TARGET_USER}" -g "${TARGET_GROUP}" -m 755 "${d}"
+		elif [[ "$(stat -c '%u' "${d}" 2>/dev/null || echo '')" == "0" ]]; then
+			chown "${TARGET_USER}:${TARGET_GROUP}" "${d}"
+		fi
+	done
+
+	local url="${ZEN_TARBALL_URL:-https://github.com/zen-browser/desktop/releases/latest/download/zen.linux-${zen_arch}.tar.xz}"
+	local stage="${base_dir}/.zen-stage.$$"
+	local tarball="${stage}/zen.tar.xz"
+	local errlog="${TMPWORK}/zen-install.log"
+	: >"${errlog}"
+
+	ui_step "installing Zen Browser (${zen_arch})"
+	rm -rf "${stage}"
+	install -d -o "${TARGET_USER}" -g "${TARGET_GROUP}" -m 755 "${stage}"
+
+	ui_dim "  downloading ${url}"
+	if ! curl -fSL --retry 3 --retry-delay 3 --connect-timeout 30 \
+		-o "${tarball}" "${url}" >>"${errlog}" 2>&1; then
+		cat "${errlog}" >>"${LOG_FILE}" 2>/dev/null || true
+		ui_warn "could not download Zen Browser"
+		tail -n 8 "${errlog}" 2>/dev/null | sed 's/^/      /' >&2 || true
+		rm -rf "${stage}"
 		return 1
 	fi
-	if [[ ! -s "${script}" ]]; then
-		ui_warn "the Zen installer came back empty"
+	if [[ ! -s "${tarball}" ]]; then
+		ui_warn "the downloaded Zen Browser archive is empty"
+		rm -rf "${stage}"
 		return 1
 	fi
 
-	# Run it as the target user: it installs under $HOME and needs no root.
-	if ! as_user bash "${script}" >"${TMPWORK}/zen-install.log" 2>&1; then
-		ui_warn "the Zen installer failed"
-		sed -n '1,8p' "${TMPWORK}/zen-install.log" 2>/dev/null | sed 's/^/      /' >&2 || true
+	# Extract inside $HOME/.tarball-installations (same filesystem as target)
+	# rather than /tmp so small tmpfs /tmp mounts never run out of space.
+	ui_dim "  extracting archive"
+	if ! tar -xJf "${tarball}" -C "${stage}" >>"${errlog}" 2>&1; then
+		cat "${errlog}" >>"${LOG_FILE}" 2>/dev/null || true
+		ui_warn "could not extract Zen Browser archive (corrupt download or missing xz)"
+		tail -n 8 "${errlog}" 2>/dev/null | sed 's/^/      /' >&2 || true
+		rm -rf "${stage}"
 		return 1
 	fi
-	rm -f "${script}"
+	rm -f "${tarball}"
 
-	local desk="${HOME_DIR}/.local/share/applications/zen.desktop"
-	if [[ ! -f "${desk}" ]]; then
-		ui_warn "Zen installed but no desktop entry was created"
+	if [[ ! -x "${stage}/zen/zen" ]]; then
+		ui_warn "unexpected Zen Browser archive layout (missing zen/zen binary)"
+		rm -rf "${stage}"
 		return 1
 	fi
+
+	# Atomically swap into place on the same filesystem.
+	rm -rf "${app_dir}"
+	if ! mv "${stage}/zen" "${app_dir}"; then
+		ui_warn "could not move Zen Browser into ${app_dir}"
+		rm -rf "${stage}"
+		return 1
+	fi
+	rm -rf "${stage}"
+	chown_user "${app_dir}"
+	manifest_dir "${app_dir}"
+
+	local launcher="${bin_dir}/zen"
+	cat >"${launcher}" <<EOF
+#!/bin/bash
+exec "${app_dir}/zen" "\$@"
+EOF
+	chmod 755 "${launcher}"
+	chown_user "${launcher}"
+	register_file "${launcher}"
+
+	local icon="${app_dir}/browser/chrome/icons/default/default128.png"
+	if [[ ! -f "${icon}" ]]; then
+		icon="$(find "${app_dir}" -name 'default128.png' -print -quit 2>/dev/null || true)"
+	fi
+
+	# Single plain desktop entry with no Actions= sub-menu so wofi displays
+	# one icon instead of a nested action list.
+	local desk="${apps_dir}/zen.desktop"
+	cat >"${desk}" <<EOF
+[Desktop Entry]
+Name=Zen Browser
+Comment=Experience tranquillity while browsing the web without people tracking you!
+Keywords=web;browser;internet
+Exec=${app_dir}/zen %u
+Icon=${icon:-zen}
+Terminal=false
+StartupNotify=true
+StartupWMClass=zen
+NoDisplay=false
+Type=Application
+MimeType=text/html;text/xml;application/xhtml+xml;application/vnd.mozilla.xul+xml;text/mml;x-scheme-handler/http;x-scheme-handler/https;
+Categories=Network;WebBrowser;
+EOF
+	chmod 644 "${desk}"
+	chown_user "${desk}"
 	register_file "${desk}"
 
-	# The upstream entry advertises desktop Actions, and a launcher such as
-	# wofi turns each Action into its own row - which is why Zen showed up as a
-	# menu instead of one icon. Dropping the Actions line leaves a single,
-	# plain launcher; the same commands stay reachable from Zen's own menu.
-	if grep -q '^Actions=' "${desk}" 2>/dev/null; then
-		as_user sed -i '/^Actions=/d' "${desk}" 2>/dev/null ||
-			sed -i '/^Actions=/d' "${desk}" 2>/dev/null || true
-		# Remove the now-orphaned [Desktop Action ...] groups as well.
-		as_user sed -i '/^\[Desktop Action /,/^$/d' "${desk}" 2>/dev/null ||
-			sed -i '/^\[Desktop Action /,/^$/d' "${desk}" 2>/dev/null || true
-	fi
-
 	if command -v update-desktop-database >/dev/null 2>&1; then
-		as_user update-desktop-database "${HOME_DIR}/.local/share/applications" >/dev/null 2>&1 ||
-			update-desktop-database "${HOME_DIR}/.local/share/applications" >/dev/null 2>&1 || true
+		as_user update-desktop-database "${apps_dir}" >/dev/null 2>&1 ||
+			update-desktop-database "${apps_dir}" >/dev/null 2>&1 || true
 	fi
 
-	ui_ok "Zen Browser installed (one launcher entry, no sub-menu)"
+	ui_ok "Zen Browser installed (${app_dir})"
 	return 0
 }
 

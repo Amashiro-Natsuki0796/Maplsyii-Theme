@@ -33,7 +33,6 @@ The log is one record per line, tab separated:
 
 import os
 import subprocess
-import sqlite3
 import sys
 import time
 
@@ -90,6 +89,17 @@ def escape_field(value: str) -> str:
     )
 
 
+def _ends_with_unescaped_quote(text: str) -> bool:
+    if not text.endswith('"'):
+        return False
+    bs = 0
+    i = len(text) - 2
+    while i >= 0 and text[i] == "\\":
+        bs += 1
+        i -= 1
+    return (bs % 2) == 0
+
+
 class NotifyParser:
     """Turn dbus-monitor's line-oriented output into notification records."""
 
@@ -129,7 +139,7 @@ class NotifyParser:
 
         if self.in_string:
             # Continuation of a multi-line string.
-            if line.endswith('"') and line.count('"') % 2 == 1:
+            if _ends_with_unescaped_quote(line):
                 self.buffer.append(line[:-1])
                 self.strings.append(unescape("\n".join(self.buffer)))
                 self.buffer = []
@@ -142,7 +152,7 @@ class NotifyParser:
 
         if line.startswith(self.STRING_PREFIX):
             payload = line[len(self.STRING_PREFIX):]
-            if payload.endswith('"') and payload.count('"') % 2 == 1:
+            if _ends_with_unescaped_quote(payload):
                 self.strings.append(unescape(payload[:-1]))
                 # Notify's four plain strings are app, icon, summary, body. The
                 # body is the last thing this tool needs, and waiting for the

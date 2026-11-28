@@ -132,23 +132,24 @@ EOF
 # guessing from the driver name: some drivers expose atomic only with extra
 # module parameters (amdgpu on CIK needs dc=1).
 sddm_gpu_has_atomic() {
-	local d=/dev/dri/card0
-
-	[[ -e "$d" ]] || return 1
-	# drmSetClientCap(DRM_CLIENT_CAP_ATOMIC) succeeds only when supported.
-	# python3 is already a dependency, and this avoids building a helper.
-	python3 - "$d" <<'PYEOF' 2>/dev/null
-import ctypes, ctypes.util, os, sys
+	python3 - <<'PYEOF' 2>/dev/null
+import ctypes, ctypes.util, glob, os, sys
 lib = ctypes.util.find_library("drm")
 if not lib:
     sys.exit(1)
 drm = ctypes.CDLL(lib)
-# DRM_CLIENT_CAP_ATOMIC = 3
-fd = os.open(sys.argv[1], os.O_RDWR)
-try:
-    sys.exit(0 if drm.drmSetClientCap(fd, 3, 1) == 0 else 1)
-finally:
-    os.close(fd)
+# DRM_CLIENT_CAP_ATOMIC = 3; check all DRM cards (card0 may not be the display GPU)
+for path in sorted(glob.glob("/dev/dri/card*")):
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        continue
+    try:
+        if drm.drmSetClientCap(fd, 3, 1) == 0:
+            sys.exit(0)
+    finally:
+        os.close(fd)
+sys.exit(1)
 PYEOF
 }
 
@@ -334,10 +335,19 @@ sddm_enable_service() {
 #  It is only a Recommends of sddm/systemd-sysv, so verify it explicitly and
 #  repair it if an earlier run used --no-install-recommends.
 # ---------------------------------------------------------------------
+sddm_has_pam_systemd() {
+	local f
+	for f in /usr/lib/*/security/pam_systemd.so \
+	         /lib/*/security/pam_systemd.so \
+	         /usr/lib/security/pam_systemd.so \
+	         /lib/security/pam_systemd.so; do
+		[[ -f "${f}" ]] && return 0
+	done
+	return 1
+}
+
 sddm_ensure_pam_systemd() {
-	if [[ -f /usr/lib/x86_64-linux-gnu/security/pam_systemd.so ]] ||
-		[[ -f /usr/lib/security/pam_systemd.so ]] ||
-		[[ -f /lib/x86_64-linux-gnu/security/pam_systemd.so ]]; then
+	if sddm_has_pam_systemd; then
 		return 0
 	fi
 	ui_warn "pam_systemd is missing - the session would log in to a black screen"
@@ -380,7 +390,13 @@ sddm_theme_loadable() {
 	local -a imports=()
 	mapfile -t imports < <(grep -rhoE '^import [A-Za-z0-9.]+' "${theme}" --include='*.qml' 2>/dev/null \
 		| awk '{print $2}' | sort -u)
-	local qmldir="/usr/lib/${DEB_HOST_MULTIARCH:-x86_64-linux-gnu}/qt6/qml"
+	local multiarch
+	multiarch="${DEB_HOST_MULTIARCH:-$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || uname -m)-linux-gnu}"
+	# dpkg-architecture already includes -linux-gnu; avoid doubling it.
+	case "${multiarch}" in
+		*-linux-gnu-linux-gnu) multiarch="${multiarch%-linux-gnu}" ;;
+	esac
+	local qmldir="/usr/lib/${multiarch}/qt6/qml"
 	local mod missing=0
 	for mod in "${imports[@]}"; do
 		case "${mod}" in
@@ -427,6 +443,31 @@ sddm_verify() {
 		fi
 	fi
 
+	# A Wayland greeter is nothing but a weston kiosk running the QML theme. If
+	# weston is missing the compositor command cannot start, SDDM has no
+	# fallback of its own, and the screen stops at a flashing cursor with the
+	# greeter never appearing - exactly what a broken CompositorCommand looks
+	# like from the outside.
+	local prof_backend prof_comp
+	# Strip only the leading "Key=" - splitting on every '=' would cut the
+	# command at "--shell=kiosk" and leave "weston --shell".
+	prof_backend="$(sed -n 's/^DisplayServer=//p' "${SDDM_PROFILE}" 2>/dev/null | head -1)"
+	prof_comp="$(sed -n 's/^CompositorCommand=//p' "${SDDM_PROFILE}" 2>/dev/null | head -1)"
+	if [[ "${prof_backend}" == "wayland" ]]; then
+		if ! have weston; then
+			ui_err "the greeter is set to a Wayland backend but weston is missing"
+			ui_err "  fix: apt install weston, or set DisplayServer=x11 in ${SDDM_PROFILE}"
+			ok=0
+		else
+			# The first word of the command has to be runnable.
+			local comp_bin="${prof_comp%% *}"
+			if [[ -n "${comp_bin}" ]] && ! have "${comp_bin}"; then
+				ui_err "CompositorCommand names '${comp_bin}', which is not installed"
+				ok=0
+			fi
+		fi
+	fi
+
 	if ! systemctl is-enabled sddm.service >/dev/null 2>&1; then
 		ui_err "sddm.service is not enabled"; ok=0
 	fi
@@ -436,8 +477,7 @@ sddm_verify() {
 	if [[ ! -f "${SESSION_DIR}/${SESSION_FILE}" ]]; then
 		ui_err "the sway wayland-session entry is missing"; ok=0
 	fi
-	if [[ ! -f /usr/lib/x86_64-linux-gnu/security/pam_systemd.so ]] &&
-		[[ ! -f /usr/lib/security/pam_systemd.so ]]; then
+	if ! sddm_has_pam_systemd; then
 		ui_err "pam_systemd is missing: login would land on a black screen"; ok=0
 	fi
 	if ((ok)); then

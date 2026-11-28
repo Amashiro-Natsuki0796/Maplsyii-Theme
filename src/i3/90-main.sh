@@ -337,6 +337,20 @@ validate_install() {
 		fi
 	fi
 
+	# Audio: pavucontrol and the bar's volume slider speak PulseAudio, and
+	# pipewire speaks its own protocol. pipewire-pulse is the bridge between
+	# them; without it the volume window waits on "establishing connection to
+	# PulseAudio" forever without reporting an error anywhere.
+	if [[ ${CORE} -eq 1 ]]; then
+		if dpkg-query -W -f='${Status}' pipewire-pulse 2>/dev/null |
+			grep -q "ok installed"; then
+			ui_ok "PulseAudio bridge present (pipewire-pulse)"
+		else
+			ui_err "pipewire-pulse is missing: the volume control will not connect"
+			ok=0
+		fi
+	fi
+
 	# The bar is a compiled C binary driven by a JSON description. Two things
 	# can break it, and both are checkable without a display: the binary must
 	# be a runnable ELF, and the JSON must parse and name the modules it lists.

@@ -79,18 +79,24 @@ vendor_name() {
 }
 
 has_atomic() {
-	python3 - /dev/dri/card0 <<'PY' 2>/dev/null
-import ctypes, ctypes.util, os, sys
+	python3 - <<'PY' 2>/dev/null
+import ctypes, ctypes.util, glob, os, sys
 lib = ctypes.util.find_library("drm")
 if not lib:
     sys.exit(1)
 drm = ctypes.CDLL(lib)
-fd = os.open(sys.argv[1], os.O_RDWR)
-try:
-    # DRM_CLIENT_CAP_ATOMIC = 3
-    sys.exit(0 if drm.drmSetClientCap(fd, 3, 1) == 0 else 1)
-finally:
-    os.close(fd)
+for path in sorted(glob.glob("/dev/dri/card*")):
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        continue
+    try:
+        # DRM_CLIENT_CAP_ATOMIC = 3
+        if drm.drmSetClientCap(fd, 3, 1) == 0:
+            sys.exit(0)
+    finally:
+        os.close(fd)
+sys.exit(1)
 PY
 }
 

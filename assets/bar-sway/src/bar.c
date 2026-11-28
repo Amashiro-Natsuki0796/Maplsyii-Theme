@@ -1,47 +1,46 @@
-/* Main: state, event loop, input handling.
+/* Main: state, poll event loop, pointer and native wl_touch handling.
  *
- * Structure is the same as the X11 bar so behaviour matches:
- *   - a 15Hz tick drives the CPU graph and the cheap state refreshes
- *   - workspace changes arrive as sway IPC events and repaint the pills
- *   - pointer enter/motion/leave drives the hover veil, button events run the
- *     region's command
- *
- * What differs is the transport: instead of an Xlib event queue and an ARGB
- * X window, this reads events from the Wayland fd (and sway's IPC fd) with a
- * single poll(), paints into a wl_shm buffer, and commits the surface.
+ * Structure matches the X11 bar:
+ *   - 30Hz tick drives the CPU sparkline and cheap state refreshes
+ *   - workspace/window changes arrive over a dedicated sway IPC event socket
+ *   - pointer enter/motion/leave drives hover veil and async tooltips
+ *   - native wl_touch handles taps (left click) and 500ms long-presses
+ *     (right click) with touch-friendly hit boxes and zero stuck states
+ *   - canonical libwayland prepare_read/poll/read_events loop prevents stalls
  */
+#include <dirent.h>
 #include <errno.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
-#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "bar.h"
 
-static int running = 1;
+static volatile sig_atomic_t running = 1;
+static volatile sig_atomic_t reload_config = 0;
 
 static void
 on_signal(int sig)
 {
-	(void)sig;
-	running = 0;
+	if (sig == SIGHUP)
+		reload_config = 1;
+	else
+		running = 0;
 }
 
-/* Bind cairo to the current shm buffer.
- *
- * Called after the first configure (which allocates the buffer) and again if
- * the compositor ever changes the surface size, since cairo_image_surface
- * holds the raw pointer and stride it was created with.
- */
+/* Create or recreate the offscreen Cairo canvas matching the current surface
+ * dimensions. wl.c copies from this canvas into a free wl_shm double buffer
+ * on commit, so cairo never writes directly into compositor-owned memory. */
 static void
 bar_cairo_setup(Bar *b)
 {
-	int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, b->wl.width);
+	draw_reset_layout();
 
 	if (b->cr) {
 		cairo_destroy(b->cr);
@@ -51,19 +50,12 @@ bar_cairo_setup(Bar *b)
 		cairo_surface_destroy(b->surface);
 		b->surface = NULL;
 	}
-	if (b->baseline) {
-		cairo_surface_destroy(b->baseline);
-		b->baseline = NULL;
-		b->baseline_valid = 0;
-	}
 
-	b->surface = cairo_image_surface_create_for_data(
-	    b->wl.shm_data, CAIRO_FORMAT_ARGB32,
-	    b->wl.width, b->wl.height, stride);
+	b->surface = cairo_image_surface_create(
+	    CAIRO_FORMAT_ARGB32, b->wl.width, b->wl.height);
 	b->cr = cairo_create(b->surface);
 }
 
-/* Map a preset name to its alpha, or -1 when the name is not one we know. */
 static double
 opacity_from_name(const char *name)
 {
@@ -78,21 +70,6 @@ opacity_from_name(const char *name)
 	return -1.0;
 }
 
-/* Bar transparency, in order of precedence:
- *
- *   1. $BAR_WL_OPACITY            - per-run override, useful for testing
- *   2. ~/.config/i3-everforest/bar.conf  - what the installer writes
- *   3. OPACITY_SOLID               - the default
- *
- * The config file matters: the installer has always written "opacity=soft"
- * (or clear/solid) there, but this function used to read the environment
- * only, so the file was written and never read and the choice never reached
- * the bar. Reading it here is what makes the three-way setting do anything.
- *
- * The file is a tiny key=value list, so it is parsed line by line rather than
- * pulled in through a config library. Comments and blank lines are skipped,
- * and only the "opacity" key is looked at.
- */
 static double
 load_opacity(void)
 {
@@ -127,7 +104,7 @@ load_opacity(void)
 
 				while (*p == ' ' || *p == '\t')
 					p++;
-				if (*p == '#' || *p == '\n' || *p == '\0')
+				if (*p == '#' || *p == '\n' || *p == '\r' || *p == '\0')
 					continue;
 
 				if (strncmp(p, "opacity", 7) != 0)
@@ -141,12 +118,11 @@ load_opacity(void)
 				while (*p == ' ' || *p == '\t')
 					p++;
 
-				/* Trim the trailing newline so the name compares equal. */
 				{
-					char *end = p;
-					while (*end && *end != '\n')
-						end++;
-					*end = '\0';
+					char *end = p + strlen(p);
+					while (end > p && (end[-1] == '\n' || end[-1] == '\r' ||
+					                   end[-1] == ' ' || end[-1] == '\t'))
+						*--end = '\0';
 				}
 
 				{
@@ -165,9 +141,6 @@ load_opacity(void)
 
 /* =====================  state refresh  ================================= */
 
-/* Find `key` within [obj, end) and return the integer that follows.
- * Returns 0 when the key is absent, which is the right default for all three
- * workspace fields. */
 static int
 field_int(const char *obj, const char *end, const char *key, size_t keylen)
 {
@@ -184,12 +157,6 @@ field_int(const char *obj, const char *end, const char *key, size_t keylen)
 	return 0;
 }
 
-/* Parse the boolean that follows `key`.
- *
- * sway serialises with spaces after the colon ("focused": true), while i3's
- * compact output has none. Skipping the whitespace here is what makes the
- * focused flag work at all - matching on "true" right after the key missed
- * every value and left every pill unhighlighted. */
 static int
 field_bool(const char *obj, const char *end, const char *key, size_t keylen)
 {
@@ -213,12 +180,11 @@ refresh_workspaces(Bar *b)
 {
 	char buf[8192];
 
-	b->ws_count = 0;
 	if (sway_get_workspaces(buf, sizeof buf) < 0)
 		return;
 
-	/* Walk the array one object at a time, counting braces so nested objects
-	 * (each workspace has a "rect") do not truncate the entry. */
+	b->ws_count = 0;
+
 	const char *p = buf;
 	while (*p && b->ws_count < 16) {
 		const char *obj = strchr(p, '{');
@@ -249,16 +215,6 @@ refresh_workspaces(Bar *b)
 			break;
 
 		WsInfo *wsi = &b->ws[b->ws_count];
-
-		wsi->num = 0;
-		wsi->focused = 0;
-		wsi->urgent = 0;
-
-		/* Search only inside this object.
-		 *
-		 * strstr() walks past `end` happily, so a workspace with no "urgent"
-		 * key picked up the next one's value - which is how the focused flag
-		 * ended up on the wrong pill. The helper below stops at `end`. */
 		wsi->num = field_int(obj, end, "\"num\":", 6);
 		wsi->focused = field_bool(obj, end, "\"focused\":", 10);
 		wsi->urgent = field_bool(obj, end, "\"urgent\":", 9);
@@ -266,12 +222,8 @@ refresh_workspaces(Bar *b)
 		b->ws_count++;
 		p = end + 1;
 	}
-
 }
 
-/* Re-read the clock. Returns 1 when the text changed, which happens once a
- * minute for "%H:%M" - the date only changes at midnight but is cheap enough to
- * compare alongside it. */
 static int
 refresh_clock(Bar *b)
 {
@@ -292,15 +244,16 @@ refresh_clock(Bar *b)
 	return 1;
 }
 
-static void
+static int
 refresh_memory(Bar *b)
 {
 	FILE *f = fopen("/proc/meminfo", "r");
 	unsigned long total = 0, avail = 0;
 	char line[256];
+	int pct;
 
 	if (!f)
-		return;
+		return 0;
 	while (fgets(line, sizeof line, f)) {
 		if (sscanf(line, "MemTotal: %lu", &total) == 1)
 			continue;
@@ -309,8 +262,16 @@ refresh_memory(Bar *b)
 	}
 	fclose(f);
 
-	if (total > 0)
-		b->memory_pct = (int)((total - avail) * 100 / total);
+	if (total == 0)
+		return 0;
+	if (avail > total)
+		avail = total;
+	pct = (int)((total - avail) * 100 / total);
+	if (pct == b->memory_pct)
+		return 0;
+
+	b->memory_pct = pct;
+	return 1;
 }
 
 static void
@@ -342,13 +303,14 @@ refresh_cpu(Bar *b)
 	if (b->cpu_seen && total > b->prev_total) {
 		unsigned long long dt = total - b->prev_total;
 		unsigned long long di = idle >= b->prev_idle ? idle - b->prev_idle : 0;
+		if (di > dt)
+			di = dt;
 		int pct = (int)((dt - di) * 100 / dt);
 
 		if (pct < 0) pct = 0;
 		if (pct > 100) pct = 100;
 		b->cpu_value = pct;
 
-		/* Shift the history left and append. */
 		if (b->cpu_count < GRAPH_POINTS) {
 			b->cpu_history[b->cpu_count++] = pct;
 		} else {
@@ -363,28 +325,16 @@ refresh_cpu(Bar *b)
 	b->cpu_seen = 1;
 }
 
-static void
+static int
 refresh_network(Bar *b)
 {
-	/* Discover the link instead of shelling out.
-	 *
-	 * The previous version ran `nmcli -t -f STATE general` every three
-	 * seconds: a fork per tick for one word of text. /sys/class/net carries the
-	 * same information with no process at all.
-	 *
-	 * Wireless is detected by the per-device `wireless` directory, not by the
-	 * numeric type field - some drivers report wlan interfaces as ARPHRD_ETHER,
-	 * which made a type-based check pick the wrong icon.
-	 */
 	DIR *d = opendir("/sys/class/net");
 	struct dirent *e;
 	int wifi_up = 0, wired_up = 0, saw_wifi = 0, saw_wired = 0;
-
-	b->network_connected = 0;
-	b->network_is_wifi = 1;
+	int new_conn, new_wifi;
 
 	if (!d)
-		return;
+		return 0;
 
 	while ((e = readdir(d)) != NULL) {
 		char path[288], buf[32] = "";
@@ -412,31 +362,35 @@ refresh_network(Bar *b)
 	closedir(d);
 
 	if (wifi_up || (saw_wifi && !saw_wired)) {
-		b->network_is_wifi = 1;
-		b->network_connected = wifi_up;
+		new_wifi = 1;
+		new_conn = wifi_up;
 	} else if (wired_up || saw_wired) {
-		b->network_is_wifi = 0;
-		b->network_connected = wired_up;
+		new_wifi = 0;
+		new_conn = wired_up;
 	} else {
-		b->network_is_wifi = 1;
-		b->network_connected = 0;
+		new_wifi = 1;
+		new_conn = 0;
 	}
+
+	if (new_wifi == b->network_is_wifi && new_conn == b->network_connected)
+		return 0;
+
+	b->network_is_wifi = new_wifi;
+	b->network_connected = new_conn;
+	return 1;
 }
 
-/* Re-read the focused window's title.
- *
- * Returns 1 when the text changed, so the caller can repaint. Without that
- * signal a title update was invisible: the only repaint triggers were a
- * workspace change and the CPU graph's partial redraw, and switching between
- * two windows in the same workspace changes neither.
- */
 static int
 refresh_title(Bar *b)
 {
 	char title[512];
+	int rc = sway_get_active_app(title, sizeof title, NULL, 0);
 
-	if (sway_get_active_app(title, sizeof title, NULL, 0) != 0)
-		return 0;
+	if (rc < 0)
+		return 0;   /* IPC failure: keep previous title */
+	if (rc > 0)
+		title[0] = '\0';   /* empty workspace: clear stale title */
+
 	if (strcmp(b->title, title) == 0)
 		return 0;
 
@@ -449,8 +403,6 @@ bar_refresh(Bar *b)
 {
 	unsigned long t = now_ms();
 
-	/* Workspaces are event driven: the main loop sets ws_dirty when sway sends
-	 * a workspace/window event, and this re-reads the list only then. */
 	if (b->ws_dirty) {
 		refresh_workspaces(b);
 
@@ -464,40 +416,32 @@ bar_refresh(Bar *b)
 		b->ws_sig = sig;
 	}
 	if (t - b->last_clock >= TICK_CLOCK_MS) {
-		/* Only a real change (once a minute) asks for a repaint; the poll
-		 * loop still calls this every second, which keeps the tick aligned to
-		 * a wall-clock minute rather than drifting. */
 		if (refresh_clock(b))
 			b->clock_dirty = 1;
 		b->last_clock = t;
 	}
 	if (t - b->last_sysinfo >= TICK_SYSINFO_MS) {
-		refresh_memory(b);
+		if (refresh_memory(b))
+			b->mem_dirty = 1;
 		refresh_cpu(b);
 		b->last_sysinfo = t;
 
-		/* The title is cheap to re-read but must not be fetched on every
-		 * tick: it costs an IPC round trip to sway. Polling it alongside the
-		 * sysinfo sample is enough for a click-to-focus change to appear
-		 * within one frame or two, and the event loop also forces a refresh
-		 * on window events (see ws_dirty below). */
 		if (refresh_title(b))
 			b->title_dirty = 1;
 	}
 	if (t - b->last_network >= TICK_NETWORK_MS) {
-		refresh_network(b);
+		if (refresh_network(b))
+			b->network_dirty = 1;
 		b->last_network = t;
 	}
 
-	/* Scroll phase for the CPU graph, same maths as the X11 bar: divide by the
-	 * measured interval and clamp at 1. */
 	if (b->cpu_last_ms) {
 		double iv = TICK_SYSINFO_MS;
 		double ph = (b->cpu_last_ms >= t)
 		                ? 0.0
 		                : (double)(t - b->cpu_last_ms) / iv;
 
-		if (ph > 1) ph = 1;
+		if (ph > 1.0) ph = 1.0;
 		b->cpu_frac = ph;
 	} else {
 		b->cpu_frac = 0.0;
@@ -530,12 +474,63 @@ region_at(Bar *b, int x, int y)
 	return -1;
 }
 
+/* Touch hit-testing: accept the full bar height [0..wl.height) so taps near
+ * the top edge of the screen or in the 4-6px margins around pills register
+ * reliably, and snap horizontally within TOUCH_HIT_PAD_X to the nearest pill. */
+static int
+region_at_touch(Bar *b, int x, int y)
+{
+	int best = -1;
+	int best_dist = TOUCH_HIT_PAD_X + 1;
+
+	if (y < 0 || y >= b->wl.height)
+		return -1;
+
+	for (int i = 0; i < b->region_count; i++) {
+		HitRegion *r = &b->regions[i];
+		if (x >= r->x && x < r->x + r->w)
+			return i;
+	}
+
+	for (int i = 0; i < b->region_count; i++) {
+		HitRegion *r = &b->regions[i];
+		int dist;
+		if (x < r->x)
+			dist = r->x - x;
+		else if (x >= r->x + r->w)
+			dist = x - (r->x + r->w - 1);
+		else
+			dist = 0;
+
+		if (dist <= TOUCH_HIT_PAD_X && dist < best_dist) {
+			best_dist = dist;
+			best = i;
+		}
+	}
+	return best;
+}
+
+static int
+region_contains_slop(const HitRegion *r, int x, int y, int slop, int bar_h)
+{
+	if (x < r->x - slop || x >= r->x + r->w + slop)
+		return 0;
+	if (y < -slop || y >= bar_h + slop)
+		return 0;
+	return 1;
+}
+
 static void
 bar_draw(Bar *b)
 {
 	int y = MARGIN_TOP;
 	int x, rx;
 	int widths[8], n = 0;
+	unsigned char *data;
+	int stride;
+
+	if (!b->cr || !b->surface || b->wl.width <= 0 || b->wl.height <= 0)
+		return;
 
 	draw_panel(b);
 	free_regions(b);
@@ -547,9 +542,7 @@ bar_draw(Bar *b)
 	x += module_screenshot(b, x, y, BAR_HEIGHT);
 	x += module_ime(b, x, y, BAR_HEIGHT);
 
-	/* right: measure first, then place from the edge inwards. The visual order
-	 * is sysinfo, launcher, notifications, power, clock, network, so the
-	 * measurement list is reversed. */
+	/* right: measure first, then place from the edge inwards. */
 	widths[n++] = module_network(b, MEASURE_X, y, BAR_HEIGHT);
 	widths[n++] = module_clock(b, MEASURE_X, y, BAR_HEIGHT);
 	widths[n++] = module_power(b, MEASURE_X, y, BAR_HEIGHT);
@@ -576,76 +569,61 @@ bar_draw(Bar *b)
 		module_window(b, mid, y, BAR_HEIGHT, rx - x);
 	}
 
-	/* Snapshot without any veil: hover repaints restore from this. */
-	{
-		if (!b->baseline) {
-			b->baseline = cairo_image_surface_create(
-			    CAIRO_FORMAT_ARGB32, b->wl.width, WINDOW_HEIGHT);
-		}
-		if (b->baseline &&
-		    cairo_surface_status(b->baseline) == CAIRO_STATUS_SUCCESS) {
-			cairo_t *bc = cairo_create(b->baseline);
-
-			/* cairo_create never returns NULL: on failure it returns an
-			 * object in an error state, and every subsequent call on it is a
-			 * no-op. Painting through it would silently leave the baseline
-			 * blank, so check before relying on it. */
-			if (bc && cairo_status(bc) == CAIRO_STATUS_SUCCESS) {
-				cairo_set_operator(bc, CAIRO_OPERATOR_SOURCE);
-				cairo_set_source_surface(bc, b->surface, 0, 0);
-				cairo_paint(bc);
-				b->baseline_valid = 1;
-			}
-			if (bc)
-				cairo_destroy(bc);
+	/* Re-sync pointer hover after regions are rebuilt (workspaces may have
+	 * shifted indices). */
+	if (b->wl.pointer_inside && !b->touch_active) {
+		b->hover_region = region_at(b, (int)b->wl.pointer_x, (int)b->wl.pointer_y);
+		if (b->hover_region >= 0) {
+			HitRegion *r = &b->regions[b->hover_region];
+			b->hb_x = r->x;
+			b->hb_y = r->y;
+			b->hb_w = r->w;
+			b->hb_h = r->h;
+		} else {
+			b->hb_w = 0;
+			b->hb_h = 0;
 		}
 	}
 
-	/* Expire a stale press (release may never arrive). */
-	if (b->pressed_region >= 0 && now_ms() > b->pressed_until)
+	/* Expire a stale press (when no finger is currently holding down). */
+	if (!b->touch_active && b->pressed_region >= 0 && now_ms() > b->pressed_until)
 		b->pressed_region = -1;
 
-	/* Veil over everything, so it tints icon and text too. */
-	if (b->pressed_region >= 0)
+	/* Re-sync press rect if index is still valid. */
+	if (b->pressed_region >= 0 && b->pressed_region < b->region_count) {
+		HitRegion *r = &b->regions[b->pressed_region];
+		b->fb_x = r->x;
+		b->fb_y = r->y;
+		b->fb_w = r->w;
+		b->fb_h = r->h;
 		draw_feedback(b, b->fb_x, b->fb_y, b->fb_w, b->fb_h,
 		              PILL_RADIUS, PRESS_ALPHA);
-	else if (b->hover_region >= 0)
+	} else if (b->hover_region >= 0 && b->hover_region < b->region_count) {
 		draw_feedback(b, b->hb_x, b->hb_y, b->hb_w, b->hb_h,
 		              PILL_RADIUS, HOVER_ALPHA);
+	}
 
 	cairo_surface_flush(b->surface);
-	wl_commit(&b->wl);
+	data = cairo_image_surface_get_data(b->surface);
+	stride = cairo_image_surface_get_stride(b->surface);
+
+	if (wl_commit_full(&b->wl, data, stride) != 0)
+		b->full_dirty = 1;
+	else
+		b->full_dirty = 0;
 }
 
-/* Repaint only the sysinfo band.
- *
- * The CPU line is the only thing that moves between samples, and it lives in
- * one small pill, so redrawing the whole 1600x46 surface at 30Hz spends most of
- * its time on modules that did not change. This clips to the band, repaints the
- * pill, its outline and the memory text (they share the rectangle), and redraws
- * the graph on top - the same split the X11 bar makes with
- * bar_draw_graph_only().
- */
 void
 bar_draw_graph_only(Bar *b)
 {
 	cairo_t *cr = b->cr;
 	int px, py, pw, ph;
+	unsigned char *data;
+	int stride;
 
-	if (!b->plot_w || !b->plot_h)
+	if (!cr || !b->surface || !b->plot_w || !b->plot_h)
 		return;
 
-	/* Repaint the plot rectangle only - not the whole sysinfo pill.
-	 *
-	 * Everything else in the pill (background, hairline outline, the memory
-	 * figure) is static between samples, and the plot sits at least 4px inside
-	 * the pill on every side, so it never overlaps the rounded corner or the
-	 * outline. Re-drawing them 60 times a second was pure waste: a pango text
-	 * layout is two orders of magnitude more expensive than the 46x20
-	 * polyline.
-	 *
-	 * The extra pixel of bleed covers the antialiased edge of the previous
-	 * frame's line, which would otherwise leave a faint trail as it scrolls. */
 	px = b->plot_x - 1;
 	py = b->plot_y - 1;
 	pw = b->plot_w + 2;
@@ -655,39 +633,39 @@ bar_draw_graph_only(Bar *b)
 	cairo_rectangle(cr, px, py, pw, ph);
 	cairo_clip(cr);
 
-	/* Flat pill colour: restore the background the line was drawn over. */
 	cairo_set_source_rgb(cr, C_PILL);
 	cairo_paint(cr);
 
 	module_draw_cpu_graph(b, b->plot_x, b->plot_y, b->plot_w, b->plot_h);
 
+	/* Keep hover/press tint consistent when the sysinfo pill is active. */
+	if (b->pressed_region >= 0 && b->pressed_region < b->region_count &&
+	    b->fb_x == b->graph_x && b->fb_y == b->graph_y) {
+		cairo_set_source_rgba(cr, 1, 1, 1, PRESS_ALPHA);
+		cairo_paint(cr);
+	} else if (b->hover_region >= 0 && b->hover_region < b->region_count &&
+	           b->hb_x == b->graph_x && b->hb_y == b->graph_y) {
+		cairo_set_source_rgba(cr, 1, 1, 1, HOVER_ALPHA);
+		cairo_paint(cr);
+	}
+
 	cairo_restore(cr);
 	cairo_surface_flush(b->surface);
 
-	wl_commit_rect(&b->wl, px, py, pw, ph);
+	data = cairo_image_surface_get_data(b->surface);
+	stride = cairo_image_surface_get_stride(b->surface);
+	wl_commit_rect(&b->wl, data, stride, px, py, pw, ph);
 }
 
-/* =====================  input  ========================================= */
+/* =====================  popup & input  ================================= */
 
-/* Does this command put a menu on screen that the bar should own?
- *
- * Matching on "wofi"/"rofi" is not enough: most controls run a helper script
- * (sway-everforest-wifi, ...-ime, ...-calendar) which starts the menu itself,
- * so the string never appears in the click command. Those scripts all end in a
- * launcher, and a second click on the icon has to close what the first one
- * opened - so they are listed by name.
- *
- * Commands that merely show a notification (screenshot, notifications history)
- * are deliberately excluded: there is nothing to toggle.
- */
 static int
 opens_menu(const char *cmd)
 {
 	static const char *const menus[] = {
 		"wofi", "rofi",
 		"sway-everforest-wifi",
-		"sway-everforest-ime",
-		"sway-everforest-calendar",
+		"sway-everforest-ime config",
 		"sway-everforest-powermenu",
 		"sway-everforest-notifications history",
 		NULL
@@ -702,12 +680,6 @@ opens_menu(const char *cmd)
 	return 0;
 }
 
-/* Is the tracked popup still alive?
- *
- * Reaps the child first: the bar is its parent, so a menu that the user closed
- * (Esc, picked an entry, clicked away) stays a zombie until someone waits on
- * it. waitpid(WNOHANG) both decides liveness and clears the zombie.
- */
 static int
 popup_alive(Bar *b)
 {
@@ -715,123 +687,116 @@ popup_alive(Bar *b)
 		return 0;
 
 	if (waitpid(b->popup_pid, NULL, WNOHANG) == 0)
-		return 1;              /* still running */
+		return 1;
 
-	/* Exited (reaped above), or gone entirely. */
 	b->popup_pid = 0;
-	b->popup_region = -1;
+	b->popup_cmd[0] = '\0';
 	return 0;
 }
 
-/* Close the tracked popup, if one is open. */
 static void
 popup_close(Bar *b)
 {
 	if (b->popup_pid <= 0) {
-		b->popup_region = -1;
+		b->popup_cmd[0] = '\0';
 		return;
 	}
-	/* Negative PID: kill the whole process group, so wofi goes away even if it
-	 * forked helper processes. */
+
 	kill(-b->popup_pid, SIGTERM);
 	kill(b->popup_pid, SIGTERM);
 
-	/* Reap it. wofi exits promptly on SIGTERM, and leaving the child as a
-	 * zombie would keep a PID around that a later popup could be confused
-	 * with. WNOHANG first so an already-exited child costs nothing; the short
-	 * blocking wait is the common case and is bounded by how fast the menu
-	 * tears its surface down. */
 	if (waitpid(b->popup_pid, NULL, WNOHANG) == 0) {
-		/* Still shutting down: give it a moment, but never block the bar for
-		 * long - the UI must stay responsive. */
-		for (int i = 0; i < 20; i++) {
-			if (waitpid(b->popup_pid, NULL, WNOHANG) != 0)
+		int reaped = 0;
+		for (int i = 0; i < 10; i++) {
+			if (waitpid(b->popup_pid, NULL, WNOHANG) != 0) {
+				reaped = 1;
 				break;
-			usleep(5000);   /* 5ms * 20 = 100ms max */
+			}
+			usleep(5000);   /* 50ms grace */
+		}
+		if (!reaped) {
+			/* Force-terminate stubborn helpers (e.g. a stalled wifi scan)
+			 * so they cannot pop up a delayed menu later or leave a zombie. */
+			kill(-b->popup_pid, SIGKILL);
+			kill(b->popup_pid, SIGKILL);
+			waitpid(b->popup_pid, NULL, WNOHANG);
 		}
 	}
 	b->popup_pid = 0;
-	b->popup_region = -1;
+	b->popup_cmd[0] = '\0';
 }
 
-/* Open `cmd` as the bar's popup, replacing or toggling as needed.
- *
- * `region` identifies the control that was clicked:
- *   - same region as the open popup  -> close it (a second click toggles)
- *   - different region               -> close the old, open the new
- *   - nothing open                   -> open
- */
 static void
-popup_toggle(Bar *b, int region, const char *cmd)
+popup_toggle(Bar *b, const char *cmd)
 {
 	int was_open = popup_alive(b);
-	int same = was_open && b->popup_region == region;
+	int same = was_open && cmd && strcmp(b->popup_cmd, cmd) == 0;
 
 	popup_close(b);
 
 	if (same)
-		return;               /* toggled off */
+		return;
 
 	if (!cmd || !*cmd)
 		return;
 
 	b->popup_pid = spawn_child(cmd);
-	b->popup_region = b->popup_pid > 0 ? region : -1;
+	if (b->popup_pid > 0)
+		snprintf(b->popup_cmd, sizeof b->popup_cmd, "%s", cmd);
+	else
+		b->popup_cmd[0] = '\0';
 }
 
-void
+static void
+bar_activate_region(Bar *b, int idx, uint32_t button, int from_touch)
+{
+	HitRegion *r;
+	const char *cmd = NULL;
+
+	if (idx < 0 || idx >= b->region_count)
+		return;
+	r = &b->regions[idx];
+
+	b->pressed_region = idx;
+	b->pressed_until = now_ms() + (from_touch ? TOUCH_TAP_FLASH_MS : 600);
+
+	if (b->tip_region != -1) {
+		b->tip_region = -1;
+		tooltip_close(b);
+	}
+	if (!from_touch)
+		b->tip_suppress = idx;
+
+	b->fb_x = r->x;
+	b->fb_y = r->y;
+	b->fb_w = r->w;
+	b->fb_h = r->h;
+
+	if (button == 0x110)        /* BTN_LEFT */
+		cmd = r->left;
+	else if (button == 0x112)   /* BTN_MIDDLE */
+		cmd = r->middle;
+	else if (button == 0x111)   /* BTN_RIGHT */
+		cmd = r->right;
+
+	if (cmd && *cmd) {
+		if (strncmp(cmd, "swaymsg ", 8) == 0) {
+			spawn(cmd);
+		} else if (opens_menu(cmd)) {
+			popup_toggle(b, cmd);
+		} else {
+			spawn(cmd);
+		}
+	}
+	bar_draw(b);
+}
+
+static void
 bar_handle_click(Bar *b, int x, int y, uint32_t button)
 {
-	for (int i = 0; i < b->region_count; i++) {
-		HitRegion *r = &b->regions[i];
-
-		if (x < r->x || x >= r->x + r->w || y < r->y || y >= r->y + r->h)
-			continue;
-
-
-		const char *cmd = NULL;
-
-		/* Flash the press now: the command may open a window over the bar, so
-		 * this is the only moment the feedback is visible. */
-		b->pressed_region = i;
-		b->pressed_until = now_ms() + 600;
-
-		/* The click means the user has read the hint; hide it until the
-		 * pointer leaves this control and comes back. */
-		if (b->tip_region != -1) {
-			b->tip_region = -1;
-			tooltip_close(b);
-		}
-		b->tip_suppress = i;
-		b->fb_x = r->x;
-		b->fb_y = r->y;
-		b->fb_w = r->w;
-		b->fb_h = r->h;
-
-		if (button == 0x110)        /* BTN_LEFT */
-			cmd = r->left;
-		else if (button == 0x112)   /* BTN_MIDDLE */
-			cmd = r->middle;
-		else if (button == 0x111)   /* BTN_RIGHT */
-			cmd = r->right;
-
-		if (cmd && *cmd) {
-			/* Workspace switches go straight out without waiting. */
-			if (strncmp(cmd, "swaymsg ", 8) == 0) {
-				b->ws_fast_until = now_ms() + 2000;
-				spawn(cmd);
-			} else if (opens_menu(cmd)) {
-				/* Menus are owned by the bar so a second click on the same
-				 * control closes them, and clicking a different control swaps
-				 * menus instead of stacking them. */
-				popup_toggle(b, i, cmd);
-			} else {
-				spawn(cmd);
-			}
-		}
-		bar_draw(b);
-		return;
-	}
+	int idx = region_at(b, x, y);
+	if (idx >= 0)
+		bar_activate_region(b, idx, button, 0);
 }
 
 /* ---- pointer listeners ------------------------------------------------ */
@@ -840,12 +805,37 @@ ptr_enter(void *data, struct wl_pointer *p, uint32_t serial,
           struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy)
 {
 	Bar *b = data;
-	(void)p; (void)serial; (void)surface;
+	(void)p; (void)serial;
 
+	if (surface != b->wl.surface)
+		return;
 
 	b->wl.pointer_inside = 1;
 	b->wl.pointer_x = wl_fixed_to_double(sx);
 	b->wl.pointer_y = wl_fixed_to_double(sy);
+
+	if (b->touch_active)
+		return;
+
+	{
+		int nx = wl_fixed_to_int(sx);
+		int ny = wl_fixed_to_int(sy);
+		int was = b->hover_region;
+
+		b->hover_region = region_at(b, nx, ny);
+		if (b->hover_region >= 0) {
+			HitRegion *r = &b->regions[b->hover_region];
+			b->hb_x = r->x;
+			b->hb_y = r->y;
+			b->hb_w = r->w;
+			b->hb_h = r->h;
+		} else {
+			b->hb_w = 0;
+			b->hb_h = 0;
+		}
+		if (was != b->hover_region)
+			bar_draw(b);
+	}
 }
 
 static void
@@ -853,9 +843,15 @@ ptr_leave(void *data, struct wl_pointer *p, uint32_t serial,
           struct wl_surface *surface)
 {
 	Bar *b = data;
-	(void)p; (void)serial; (void)surface;
+	int need_draw = 0;
+	(void)p; (void)serial;
+
+	if (surface != b->wl.surface)
+		return;
 
 	b->wl.pointer_inside = 0;
+	b->wl.pointer_button = 0;
+	b->tip_suppress = -1;
 
 	if (b->tip_region != -1) {
 		b->tip_region = -1;
@@ -863,16 +859,17 @@ ptr_leave(void *data, struct wl_pointer *p, uint32_t serial,
 	}
 
 	if (b->hover_region >= 0) {
-		int was = b->hover_region;
 		b->hover_region = -1;
-		if (was < b->region_count) {
-			HitRegion *r = &b->regions[was];
-			b->hb_w = 0;
-			b->hb_h = 0;
-			(void)r;
-		}
-		bar_draw(b);
+		b->hb_w = 0;
+		b->hb_h = 0;
+		need_draw = 1;
 	}
+	if (!b->touch_active && b->pressed_region >= 0) {
+		b->pressed_region = -1;
+		need_draw = 1;
+	}
+	if (need_draw)
+		bar_draw(b);
 }
 
 static void
@@ -882,6 +879,9 @@ ptr_motion(void *data, struct wl_pointer *p, uint32_t time,
 	Bar *b = data;
 	(void)p; (void)time;
 
+	if (!b->wl.pointer_inside || b->touch_active)
+		return;
+
 	int nx = wl_fixed_to_int(sx);
 	int ny = wl_fixed_to_int(sy);
 	int was = b->hover_region;
@@ -890,8 +890,6 @@ ptr_motion(void *data, struct wl_pointer *p, uint32_t time,
 	b->wl.pointer_y = wl_fixed_to_double(sy);
 	b->hover_region = region_at(b, nx, ny);
 
-	/* Keep the veil rectangle in step on every motion, not only on change:
-	 * two writers would otherwise leave it stale. */
 	if (b->hover_region >= 0) {
 		HitRegion *r = &b->regions[b->hover_region];
 		b->hb_x = r->x;
@@ -903,9 +901,9 @@ ptr_motion(void *data, struct wl_pointer *p, uint32_t time,
 		b->hb_h = 0;
 	}
 
-	/* Tooltip follows the hovered control, and disappears the moment the
-	 * pointer leaves the bar or lands on another window. A control that was
-	 * just clicked keeps its tooltip hidden until the pointer leaves it. */
+	if (b->hover_region != b->tip_suppress)
+		b->tip_suppress = -1;
+
 	{
 		int want = (b->hover_region == b->tip_suppress) ? -1 : b->hover_region;
 
@@ -914,7 +912,6 @@ ptr_motion(void *data, struct wl_pointer *p, uint32_t time,
 			if (want >= 0 && want < b->region_count &&
 			    b->regions[want].tip && b->regions[want].tip[0]) {
 				HitRegion *hr = &b->regions[want];
-
 				tooltip_show(b, hr->tip, hr->x, hr->w);
 			} else {
 				tooltip_close(b);
@@ -922,26 +919,8 @@ ptr_motion(void *data, struct wl_pointer *p, uint32_t time,
 		}
 	}
 
-	if (was != b->hover_region) {
-		/* Repaint only the two pills involved. A full redraw re-runs every
-		 * module including the centre title, and on the X11 bar that made the
-		 * title blink as the pointer crossed the bar. */
-		if (was >= 0 && was < b->region_count) {
-			HitRegion *o = &b->regions[was];
-			/* Restore from the baseline, then re-tint if needed. */
-			if (b->baseline_valid) {
-				cairo_save(b->cr);
-				cairo_rectangle(b->cr, o->x, o->y, o->w, o->h);
-				cairo_clip(b->cr);
-				cairo_set_operator(b->cr, CAIRO_OPERATOR_SOURCE);
-				cairo_set_source_surface(b->cr, b->baseline, 0, 0);
-				cairo_paint(b->cr);
-				cairo_set_operator(b->cr, CAIRO_OPERATOR_OVER);
-				cairo_restore(b->cr);
-			}
-		}
+	if (was != b->hover_region)
 		bar_draw(b);
-	}
 }
 
 static void
@@ -951,6 +930,8 @@ ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time,
 	Bar *b = data;
 	(void)p; (void)serial; (void)time;
 
+	if (b->touch_active)
+		return;
 
 	if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
 		b->wl.pointer_button = button;
@@ -971,8 +952,6 @@ ptr_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis,
 	(void)data; (void)p; (void)time; (void)axis; (void)value;
 }
 
-/* wl_pointer v5+ frame/axis_source/axis_stop/axis_discrete; bind to version 5
- * so the compositor may send them, and accept them as no-ops. */
 static void
 ptr_frame(void *data, struct wl_pointer *p)
 {
@@ -1009,89 +988,159 @@ static const struct wl_pointer_listener pointer_listener = {
 	.axis_discrete = ptr_axis_discrete,
 };
 
-/* ---- keyboard: only for the URL-less shortcuts the bar needs ---------- */
+/* ---- native wl_touch listeners ---------------------------------------- */
 static void
-kbd_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int32_t fd,
-           uint32_t size)
+touch_reset(Bar *b)
+{
+	b->touch_active = 0;
+	b->touch_region = -1;
+	b->touch_moved_out = 0;
+	b->touch_long_fired = 0;
+}
+
+static void
+touch_down(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time,
+           struct wl_surface *surface, int32_t id, wl_fixed_t sx, wl_fixed_t sy)
 {
 	Bar *b = data;
-	(void)kb;
+	int x, y, reg;
+	(void)touch; (void)serial; (void)time;
 
-	struct xkb_context *ctx = b->wl.xkb_ctx;
+	if (surface != b->wl.surface)
+		return;
+	if (b->touch_active)
+		return;   /* track only the primary finger */
 
-	if (!ctx)
-		ctx = b->wl.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	x = wl_fixed_to_int(sx);
+	y = wl_fixed_to_int(sy);
+	reg = region_at_touch(b, x, y);
 
-	if (format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && ctx) {
-		char *map = __builtin_alloca((size_t)size + 1);
-		ssize_t n = read(fd, map, (size_t)size);
+	/* Touch never shows persistent hover veils or hover tooltips. */
+	if (b->tip_region != -1) {
+		b->tip_region = -1;
+		tooltip_close(b);
+	}
+	b->hover_region = -1;
+	b->hb_w = 0;
+	b->hb_h = 0;
 
-		if (n > 0) {
-			map[n] = '\0';
-			struct xkb_keymap *km = xkb_keymap_new_from_string(
-			    ctx, map, XKB_KEYMAP_FORMAT_TEXT_V1,
-			    XKB_KEYMAP_COMPILE_NO_FLAGS);
-			if (km) {
-				if (b->wl.xkb_state)
-					xkb_state_unref(b->wl.xkb_state);
-				if (b->wl.xkb_keymap)
-					xkb_keymap_unref(b->wl.xkb_keymap);
-				b->wl.xkb_keymap = km;
-				b->wl.xkb_state = xkb_state_new(km);
-			}
+	b->touch_active = 1;
+	b->touch_id = id;
+	b->touch_start_x = wl_fixed_to_double(sx);
+	b->touch_start_y = wl_fixed_to_double(sy);
+	b->touch_cur_x = b->touch_start_x;
+	b->touch_cur_y = b->touch_start_y;
+	b->touch_down_ms = now_ms();
+	b->touch_region = reg;
+	b->touch_moved_out = 0;
+	b->touch_long_fired = 0;
+
+	if (reg >= 0 && reg < b->region_count) {
+		HitRegion *r = &b->regions[reg];
+		b->pressed_region = reg;
+		b->pressed_until = b->touch_down_ms + 10000;
+		b->fb_x = r->x;
+		b->fb_y = r->y;
+		b->fb_w = r->w;
+		b->fb_h = r->h;
+	} else {
+		b->pressed_region = -1;
+	}
+	bar_draw(b);
+}
+
+static void
+touch_motion(void *data, struct wl_touch *touch, uint32_t time,
+             int32_t id, wl_fixed_t sx, wl_fixed_t sy)
+{
+	Bar *b = data;
+	(void)touch; (void)time;
+
+	if (!b->touch_active || id != b->touch_id)
+		return;
+
+	b->touch_cur_x = wl_fixed_to_double(sx);
+	b->touch_cur_y = wl_fixed_to_double(sy);
+
+	if (b->touch_moved_out || b->touch_long_fired || b->touch_region < 0)
+		return;
+
+	if (b->touch_region >= b->region_count ||
+	    !region_contains_slop(&b->regions[b->touch_region],
+	                          (int)b->touch_cur_x, (int)b->touch_cur_y,
+	                          TOUCH_SLOP_PX, b->wl.height)) {
+		b->touch_moved_out = 1;
+		if (b->pressed_region >= 0) {
+			b->pressed_region = -1;
+			bar_draw(b);
 		}
 	}
-	close(fd);
 }
 
 static void
-kbd_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
-          struct wl_surface *surface, struct wl_array *keys)
-{
-	(void)data; (void)kb; (void)serial; (void)surface; (void)keys;
-}
-
-static void
-kbd_leave(void *data, struct wl_keyboard *kb, uint32_t serial,
-          struct wl_surface *surface)
-{
-	(void)data; (void)kb; (void)serial; (void)surface;
-}
-
-static void
-kbd_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time,
-        uint32_t key, uint32_t state)
-{
-	(void)data; (void)kb; (void)serial; (void)time; (void)key; (void)state;
-}
-
-static void
-kbd_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
-              uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group)
+touch_up(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time,
+         int32_t id)
 {
 	Bar *b = data;
-	(void)kb; (void)serial;
+	int reg, moved, long_fired;
+	(void)touch; (void)serial; (void)time;
 
-	if (b->wl.xkb_state)
-		xkb_state_update_mask(b->wl.xkb_state, dep, lat, lock, 0, 0, group);
+	if (!b->touch_active || id != b->touch_id)
+		return;
+
+	reg = b->touch_region;
+	moved = b->touch_moved_out;
+	long_fired = b->touch_long_fired;
+
+	touch_reset(b);
+	b->hover_region = -1;
+	b->hb_w = 0;
+	b->hb_h = 0;
+
+	if (!moved && !long_fired && reg >= 0 && reg < b->region_count) {
+		bar_activate_region(b, reg, 0x110 /* BTN_LEFT */, 1);
+	} else if (b->pressed_region >= 0) {
+		b->pressed_region = -1;
+		bar_draw(b);
+	}
 }
 
 static void
-kbd_repeat(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay)
+touch_frame(void *data, struct wl_touch *touch)
 {
-	(void)data; (void)kb; (void)rate; (void)delay;
+	(void)data; (void)touch;
 }
 
-static const struct wl_keyboard_listener keyboard_listener = {
-	.keymap = kbd_keymap,
-	.enter = kbd_enter,
-	.leave = kbd_leave,
-	.key = kbd_key,
-	.modifiers = kbd_modifiers,
-	.repeat_info = kbd_repeat,
+static void
+touch_cancel(void *data, struct wl_touch *touch)
+{
+	Bar *b = data;
+	int need_draw = (b->pressed_region >= 0 || b->hover_region >= 0);
+	(void)touch;
+
+	touch_reset(b);
+	b->pressed_region = -1;
+	b->hover_region = -1;
+	b->hb_w = 0;
+	b->hb_h = 0;
+
+	if (b->tip_region != -1) {
+		b->tip_region = -1;
+		tooltip_close(b);
+	}
+	if (need_draw)
+		bar_draw(b);
+}
+
+static const struct wl_touch_listener touch_listener = {
+	.down = touch_down,
+	.up = touch_up,
+	.motion = touch_motion,
+	.frame = touch_frame,
+	.cancel = touch_cancel,
 };
 
-/* wl_seat ------------------------------------------------------------- */
+/* ---- wl_seat (supports hotplugging pointer and touch) ----------------- */
 static void
 seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
 {
@@ -1100,10 +1149,32 @@ seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
 	if ((caps & WL_SEAT_CAPABILITY_POINTER) && !b->wl.pointer) {
 		b->wl.pointer = wl_seat_get_pointer(seat);
 		wl_pointer_add_listener(b->wl.pointer, &pointer_listener, b);
+	} else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && b->wl.pointer) {
+		wl_pointer_destroy(b->wl.pointer);
+		b->wl.pointer = NULL;
+		b->wl.pointer_inside = 0;
+		b->wl.pointer_button = 0;
+		if (b->hover_region >= 0) {
+			b->hover_region = -1;
+			b->full_dirty = 1;
+		}
+		if (b->tip_region != -1) {
+			b->tip_region = -1;
+			tooltip_close(b);
+		}
 	}
-	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !b->wl.keyboard) {
-		b->wl.keyboard = wl_seat_get_keyboard(seat);
-		wl_keyboard_add_listener(b->wl.keyboard, &keyboard_listener, b);
+
+	if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !b->wl.touch) {
+		b->wl.touch = wl_seat_get_touch(seat);
+		wl_touch_add_listener(b->wl.touch, &touch_listener, b);
+	} else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && b->wl.touch) {
+		wl_touch_destroy(b->wl.touch);
+		b->wl.touch = NULL;
+		if (b->touch_active) {
+			touch_reset(b);
+			b->pressed_region = -1;
+			b->full_dirty = 1;
+		}
 	}
 }
 
@@ -1118,14 +1189,6 @@ static const struct wl_seat_listener seat_listener = {
 	.name = seat_name,
 };
 
-/* Called by wl.c's registry when a seat appears. */
-/* The Bar being initialised, published for the registry callback.
- *
- * wl.c binds wl_seat inside the registry handler, and the capabilities event
- * arrives on the roundtrip that ends wl_init - so the listener has to be
- * attached right there, before wl_init returns. The callback only receives the
- * wl_seat, so the owning Bar is kept here. There is exactly one bar per
- * process, which is what makes a file-scope pointer acceptable. */
 static Bar *g_bar;
 
 void
@@ -1135,16 +1198,6 @@ bar_seat_attach(struct wl_seat *seat)
 		wl_seat_add_listener(seat, &seat_listener, g_bar);
 }
 
-void bar_seat_setup(Bar *b);
-void
-bar_seat_setup(Bar *b)
-{
-	/* The listener was already attached by bar_seat_attach() when wl_seat was
-	 * bound inside the registry callback. Only record the instance here; adding
-	 * a second listener is an error ("proxy already has listener"). */
-	g_bar = b;
-}
-
 /* =====================  main  ========================================== */
 
 int
@@ -1152,158 +1205,221 @@ main(void)
 {
 	Bar b;
 	unsigned long last_tick = 0;
-	int wfd, ifd;
+	int wfd;
 
 	memset(&b, 0, sizeof b);
 	b.panel_alpha = load_opacity();
 	b.hover_region = -1;
-	b.popup_pid = 0;
-	b.popup_region = -1;
 	b.pressed_region = -1;
+	b.touch_region = -1;
 	b.tip_region = -1;
 	b.tip_suppress = -1;
-	b.wl.pointer_inside = 0;
 
-	/* Width is decided by the compositor; start with the common case so the
-	 * first buffer allocation has sensible dimensions.
-	 *
-	 * wl_init() blocks until the layer surface is configured, and it is that
-	 * configure callback which allocates the shm buffer. So the cairo surface
-	 * can only be created after it returns - binding cairo to shm_data before
-	 * the first configure left it pointing at NULL, and every frame was drawn
-	 * into memory the compositor never saw. */
-	/* Publish the instance before wl_init: the registry callback binds wl_seat
-	 * during that call and needs to attach the listener immediately. */
 	g_bar = &b;
 
 	if (wl_init(&b.wl, 1920, WINDOW_HEIGHT) != 0)
 		return 1;
 
-	if (!b.wl.shm_data) {
-		fprintf(stderr, "bar: no shm buffer after configure\n");
-		return 1;
-	}
-
 	bar_cairo_setup(&b);
 
-	bar_seat_setup(&b);
-
-	/* Force the seat's capabilities event to arrive now.
-	 *
-	 * wl_seat_add_listener only registers the callback; the compositor sends
-	 * capabilities on the next flush/dispatch. The main loop below polls the
-	 * fd itself and only calls wl_display_dispatch when the fd is readable, so
-	 * without this roundtrip the pointer object was never created and the bar
-	 * rendered fine but ignored every click and hover.
-	 */
+	/* Roundtrip so wl_seat.capabilities arrives and binds pointer/touch. */
 	if (wl_display_roundtrip(b.wl.dpy) < 0) {
 		fprintf(stderr, "bar: seat roundtrip failed\n");
 		return 1;
 	}
 
-	if (!b.wl.pointer)
-		fprintf(stderr, "bar: no pointer device (clicks will not work)\n");
+	if (!b.wl.pointer && !b.wl.touch)
+		fprintf(stderr, "bar: no pointer or touch device yet (waiting for seat)\n");
 
 	b.ws_dirty = 1;
 	bar_refresh(&b);
 	bar_draw(&b);
 
-
 	sway_subscribe();
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
+	signal(SIGHUP, on_signal);
+	signal(SIGPIPE, SIG_IGN);
 
 	wfd = wl_display_get_fd(b.wl.dpy);
-	ifd = sway_fd();
 
 	while (running && b.wl.configured > 0) {
 		struct pollfd fds[2];
 		int nfds = 0, rc;
-		unsigned long t = now_ms();
-		int timeout = (int)TICK_MS;
+		int flush_eagain = 0;
+		int ifd;
+		unsigned long t;
+
+		/* Canonical Wayland poll integration: drain pending events before
+		 * arming prepare_read so buffered events can never strand poll(). */
+		while (wl_display_prepare_read(b.wl.dpy) != 0) {
+			if (wl_display_dispatch_pending(b.wl.dpy) < 0) {
+				running = 0;
+				break;
+			}
+		}
+		if (!running || b.wl.configured <= 0) {
+			wl_display_cancel_read(b.wl.dpy);
+			break;
+		}
+
+		while (wl_display_flush(b.wl.dpy) < 0) {
+			if (errno == EAGAIN) {
+				flush_eagain = 1;
+				break;
+			}
+			if (errno == EINTR)
+				continue;
+			wl_display_cancel_read(b.wl.dpy);
+			running = 0;
+			break;
+		}
+		if (!running)
+			break;
 
 		fds[nfds].fd = wfd;
-		fds[nfds].events = POLLIN;
+		fds[nfds].events = POLLIN | (flush_eagain ? POLLOUT : 0);
+		fds[nfds].revents = 0;
 		nfds++;
+
+		ifd = sway_fd();
 		if (ifd >= 0) {
 			fds[nfds].fd = ifd;
 			fds[nfds].events = POLLIN;
+			fds[nfds].revents = 0;
 			nfds++;
 		}
 
-		rc = poll(fds, (nfds_t)nfds, timeout);
+		rc = poll(fds, (nfds_t)nfds, (int)TICK_MS);
+		if (rc < 0) {
+			wl_display_cancel_read(b.wl.dpy);
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+
 		if (rc > 0) {
+			if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+				wl_display_cancel_read(b.wl.dpy);
+				break;
+			}
 			if (fds[0].revents & POLLIN) {
-				if (wl_display_dispatch(b.wl.dpy) < 0)
+				if (wl_display_read_events(b.wl.dpy) < 0)
+					break;
+				if (wl_display_dispatch_pending(b.wl.dpy) < 0)
+					break;
+			} else {
+				wl_display_cancel_read(b.wl.dpy);
+			}
+			if (fds[0].revents & POLLOUT) {
+				if (wl_display_flush(b.wl.dpy) < 0 &&
+				    errno != EAGAIN && errno != EINTR)
 					break;
 			}
-			if (nfds > 1 && (fds[1].revents & POLLIN)) {
-				while (sway_pending())
-					sway_read_event();
-				b.ws_dirty = 1;
 
-				/* A window event is exactly when the title changes, so read
-				 * it now instead of waiting for the next sysinfo sample. The
-				 * IPC round trip is one request and only happens on events. */
-				if (refresh_title(&b))
-					b.title_dirty = 1;
+			if (nfds > 1) {
+				if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+					sway_close_events();
+				} else if (fds[1].revents & POLLIN) {
+					while (sway_pending())
+						sway_read_event();
+					b.ws_dirty = 1;
+					if (refresh_title(&b))
+						b.title_dirty = 1;
+				}
 			}
+		} else {
+			wl_display_cancel_read(b.wl.dpy);
+		}
+
+		if (reload_config) {
+			reload_config = 0;
+			b.panel_alpha = load_opacity();
+			b.full_dirty = 1;
+		}
+
+		/* Handle output resize / tablet screen rotation cleanly. */
+		if (b.wl.resized) {
+			b.wl.resized = 0;
+			if (b.tip_region != -1) {
+				b.tip_region = -1;
+				tooltip_close(&b);
+			}
+			touch_reset(&b);
+			b.pressed_region = -1;
+			b.hover_region = -1;
+			bar_cairo_setup(&b);
+			b.full_dirty = 1;
 		}
 
 		t = now_ms();
+
+		/* Touch long-press -> right-click action (makes IME/OSK config,
+		 * WiFi details, region screenshot, calendar, DND reachable on touch). */
+		if (b.touch_active && !b.touch_moved_out && !b.touch_long_fired &&
+		    b.touch_region >= 0 && t - b.touch_down_ms >= TOUCH_LONG_PRESS_MS) {
+			int reg = b.touch_region;
+			b.touch_long_fired = 1;
+			if (reg < b.region_count && b.regions[reg].right &&
+			    b.regions[reg].right[0]) {
+				b.pressed_region = -1;
+				bar_activate_region(&b, reg, 0x111 /* BTN_RIGHT */, 1);
+			} else {
+				b.pressed_region = -1;
+				b.full_dirty = 1;
+			}
+		}
+
 		if (t - last_tick >= TICK_MS) {
-			int ws_changed = b.ws_dirty;
-			int cpu_before = b.cpu_count;
-			int cpu_val_before = b.cpu_value;
+			int ws_changed;
 
 			last_tick = t;
+
+			/* Reap exited popup children promptly so zombies do not linger. */
+			popup_alive(&b);
+
+			/* Reconnect sway IPC event subscription if it ever dropped. */
+			if (sway_fd() < 0 && t - b.last_ipc_retry >= 2000) {
+				b.last_ipc_retry = t;
+				if (sway_subscribe() == 0) {
+					b.ws_dirty = 1;
+					if (refresh_title(&b))
+						b.title_dirty = 1;
+				}
+			}
+
+			ws_changed = b.ws_dirty;
 			bar_refresh(&b);
 
-			/* Repaint on the graph's own cadence, like the X11 bar.
-			 *
-			 * The CPU line slides continuously: cpu_frac is the fraction of a
-			 * sample interval elapsed, and the strip is drawn shifted by it.
-			 * That only produces smooth motion if the frame is redrawn between
-			 * samples - the sample itself arrives just four times a second.
-			 *
-			 * An earlier version repainted only when a new sample landed, so
-			 * the line moved in 250ms jumps: 4Hz, which reads as stutter. The
-			 * other two conditions are folded in rather than gating the draw,
-			 * because the graph has to be redrawn every tick regardless.
-			 *
-			 * The right place for a narrower optimisation would be a partial
-			 * repaint of the sysinfo band, which the X11 bar does with a clip;
-			 * the whole bar is ~1600x46, so a full redraw at 30Hz is still
-			 * cheap here and keeps the code honest. */
-			(void)cpu_before;
-			(void)cpu_val_before;
+			if (!b.touch_active && b.pressed_region >= 0 && t > b.pressed_until) {
+				b.pressed_region = -1;
+				b.full_dirty = 1;
+			}
 
-			/* A clock change needs a full draw: bar_draw_graph_only() only
-			 * repaints the plot rectangle, so the time text kept whatever it
-			 * was at the last full frame and looked frozen until something
-			 * else happened to redraw the bar. */
-			if (ws_changed || b.title_dirty || b.clock_dirty) {
+			if (ws_changed || b.title_dirty || b.clock_dirty ||
+			    b.mem_dirty || b.network_dirty || b.full_dirty) {
 				b.ws_dirty = 0;
 				b.title_dirty = 0;
 				b.clock_dirty = 0;
+				b.mem_dirty = 0;
+				b.network_dirty = 0;
+				b.full_dirty = 0;
 				bar_draw(&b);
-			} else if (wl_frame_ready(&b.wl)) {
-				/* Only draw when the compositor has already presented the
-				 * previous frame. Drawing while it is still on screen just
-				 * replaces a buffer the user never saw; the callback is what
-				 * keeps us at exactly the display rate instead of guessing. */
+			} else if (wl_frame_ready(&b.wl, t)) {
 				bar_draw_graph_only(&b);
 			}
 		}
 	}
 
-	/* Push any pending requests before tearing down. */
+	tooltip_close(&b);
+	free_regions(&b);
 	wl_display_flush(b.wl.dpy);
 	wl_finish(&b.wl);
+	draw_cleanup();
 	if (b.cr) cairo_destroy(b.cr);
 	if (b.surface) cairo_surface_destroy(b.surface);
-	if (b.baseline) cairo_surface_destroy(b.baseline);
+	sway_close_events();
 
 	return 0;
 }

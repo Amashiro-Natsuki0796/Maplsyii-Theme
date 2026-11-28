@@ -5,7 +5,7 @@
 # Waybar's ~29 MB.
 
 CC      ?= cc
-PKGS     = wayland-client cairo pangocairo xkbcommon
+PKGS     = wayland-client cairo pangocairo
 CFLAGS  += -O2 -Wall -Wextra -std=c11 -D_GNU_SOURCE -D_DEFAULT_SOURCE
 CFLAGS  += $(shell pkg-config --cflags $(PKGS))
 CFLAGS  += -Iproto

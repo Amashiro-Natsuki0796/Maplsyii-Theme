@@ -1,14 +1,9 @@
-/* The bar's modules, ported one-for-one from the X11 bar (assets/bar-c/src).
+/* The bar's modules, ported one-for-one from the X11 bar (assets/bar-i3/src).
  *
  * Every module returns the width it occupies and, when the x coordinate is
- * real, draws itself and registers its click regions. The X11 original had a
- * MEASURE_X sentinel for the measure-only pass; here the two passes are explicit
- * (measure functions are separate), which keeps the drawing code free of the
- * "is this a real draw?" branch.
+ * real (not MEASURE_X), draws itself and registers its click regions.
  */
 #include <math.h>
-#include <stdio.h>
-#include <stdio.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,8 +75,7 @@ module_separator(Bar *b, int x, int y, int h)
 	return w + 2 * 2;   /* margin: 5px 2px */
 }
 
-/* Camera: left = full screenshot, middle = colour picker, right = region.
- * Same three-way split as the X11 bar, so the control behaves identically. */
+/* Camera: left = full screenshot, middle = colour picker, right = region. */
 int
 module_screenshot(Bar *b, int x, int y, int h)
 {
@@ -102,12 +96,12 @@ module_screenshot(Bar *b, int x, int y, int h)
 		           "sway-everforest-shot region");
 		set_region_tip(b, "Screenshot / colour picker\n"
 		                 "Left: full screen   Middle: pick a colour\n"
-		                 "Right: drag a region");
+		                 "Right / Long press: drag a region");
 	}
 	return w + 2 * PILL_MARGIN;
 }
 
-/* Keyboard glyph: left toggles the IME, right opens the configuration. */
+/* Keyboard glyph: left toggles the IME, right / long press opens settings & OSK. */
 int
 module_ime(Bar *b, int x, int y, int h)
 {
@@ -129,15 +123,12 @@ module_ime(Bar *b, int x, int y, int h)
 		           "sway-everforest-ime toggle", NULL,
 		           "sway-everforest-ime config");
 		set_region_tip(b, "Input method\n"
-		                 "Left: switch   Right: configure");
+		                 "Left: switch   Right / Long press: configure & OSK");
 	}
 	return w + 2 * PILL_MARGIN;
 }
 
 /* ---------- CPU graph -------------------------------------------------- */
-/* Straight port of module_draw_cpu_graph_at(): one rigid strip sliding left by
- * frac*step, clipped to the plot, with the last segment extrapolated so the
- * right border never gaps. The reasoning is unchanged from the X11 version. */
 void
 module_draw_cpu_graph(Bar *b, int x, int y, int w, int h)
 {
@@ -208,7 +199,6 @@ module_draw_cpu_graph(Bar *b, int x, int y, int w, int h)
 	cairo_restore(cr);
 }
 
-/* Hairline outline around the sysinfo pill: gtk's box-shadow inset. */
 void
 sysinfo_outline(Bar *b, int x, int y, int w, int h)
 {
@@ -226,7 +216,6 @@ module_sysinfo(Bar *b, int x, int y, int h)
 {
 	char label[64];
 	snprintf(label, sizeof label, "\xef\x87\x80 %d%%", b->memory_pct);
-	/* \xef\x87\x80 = U+F1C0 database glyph */
 
 	int tw = text_width(b, label);
 	int w = tw + SYSINFO_LABEL_PAD + 2 * PAD_SYSINFO + 6 + GRAPH_WIDTH;
@@ -263,11 +252,6 @@ module_sysinfo(Bar *b, int x, int y, int h)
 }
 
 /* ---------- right-hand icon pills -------------------------------------- */
-/* A coloured icon pill. `pad` is the per-module horizontal padding, matching
- * what the X11 bar reads from its config (PAD_LAUNCHER / PAD_NOTIF / ...):
- * each pill has its own inset, so one shared constant made every one of them
- * the wrong width. `minw` is the CSS min-width, applied only to the pills that
- * declare it. */
 static int
 icon_pill(Bar *b, int x, int y, int h, const char *glyph, int pad, int minw,
           double radius, int weight, int yoff,
@@ -305,13 +289,7 @@ module_launcher(Bar *b, int x, int y, int h)
 	                 PANGO_WEIGHT_HEAVY, 1,
 	                 C_LAUNCHER, C_LAUNCHER_FG,
 	                 "Application launcher\nMod+D\n"
-	                 "Right: window switcher",
-	                 /* --no-actions drops the secondary action list that
-	                  * wofi otherwise builds from a .desktop file's Actions=
-	                  * key. Browsers ship several (new window, private window,
-	                  * profile manager), so a right click opened a nested menu
-	                  * over the launcher; the launcher is meant to read as a flat
-	                  * list of applications. */
+	                 "Right / Long press: window switcher",
 	                 "wofi --show drun --no-actions", NULL,
 	                 "wofi --show windows");
 }
@@ -323,7 +301,7 @@ module_notifications(Bar *b, int x, int y, int h)
 	                 PAD_NOTIF, ICON_MIN_W, R_NOTIF, FONT_WEIGHT, 1,
 	                 C_NOTIF, C_WHITE,
 	                 "Notifications\n"
-	                 "Left: history   Middle: clear   Right: do not disturb",
+	                 "Left: history   Middle: clear   Right / Long press: do not disturb",
 	                 "sway-everforest-notifications history",
 	                 "sway-everforest-notifications clear",
 	                 "sway-everforest-notifications toggle");
@@ -358,7 +336,7 @@ module_clock(Bar *b, int x, int y, int h)
 		add_region(b, bx, by, w, bh,
 		           "sway-everforest-calendar", NULL,
 		           "sway-everforest-calendar terminal");
-		set_region_tip(b, "Date and calendar\nClick to open");
+		set_region_tip(b, "Date and calendar\nLeft: date   Right / Long press: month view");
 	}
 	return w + 2 * PILL_MARGIN;
 }
@@ -367,8 +345,6 @@ module_clock(Bar *b, int x, int y, int h)
 int
 module_network(Bar *b, int x, int y, int h)
 {
-	/* Fixed pill width: the X11 bar reserves 17 + 2*11 for the icon it draws,
-	 * which keeps the surrounding layout identical. */
 	int w = 17 + 2 * PILL_PAD_X;
 
 	if (x != MEASURE_X) {
@@ -378,14 +354,10 @@ module_network(Bar *b, int x, int y, int h)
 
 		draw_pill(b, bx, by, w, bh, C_PILL);
 
-		/* Icon box matches the old glyph: 18 wide, 14 tall, centred. */
 		{
 			int ix = bx + (w - 18) / 2;
 			int iy = by + (bh - 14) / 2;
 
-			/* Wireless and wired get their own symbol; a machine with only
-			 * an Ethernet port should not advertise a wifi icon it can never
-			 * use. Connection state is carried by colour. */
 			if (b->network_is_wifi) {
 				if (b->network_connected)
 					draw_wifi(b, ix, iy, 18, 14, WIFI_TOP, WIFI_MID, WIFI_DOT);
@@ -403,12 +375,64 @@ module_network(Bar *b, int x, int y, int h)
 		           "sway-everforest-wifi", NULL,
 		           "sway-everforest-wifi config");
 		set_region_tip(b, "Network\n"
-		                 "Left: scan networks   Right: connection details");
+		                 "Left: scan networks   Right / Long press: connection details");
 	}
 	return w + 2 * PILL_MARGIN;
 }
 
 /* ---------- centre: window title --------------------------------------- */
+/* Drop one complete UTF-8 codepoint from the end of `s` (length `len`). */
+static size_t
+utf8_drop_last(char *s, size_t len)
+{
+	if (len == 0)
+		return 0;
+	len--;
+	while (len > 0 && ((unsigned char)s[len] & 0xC0) == 0x80)
+		len--;
+	s[len] = '\0';
+	return len;
+}
+
+/* Copy up to `max_chars` UTF-8 codepoints from `src` into `dst` (size `dstsz`).
+ * Returns 1 if truncation occurred, 0 otherwise. */
+static int
+utf8_copy_limit(const char *src, char *dst, size_t dstsz, size_t max_chars)
+{
+	size_t bytes = 0, chars = 0;
+	const unsigned char *p = (const unsigned char *)src;
+
+	if (!dstsz)
+		return 0;
+
+	while (*p) {
+		size_t clen = 1;
+		if ((*p & 0x80) == 0x00)      clen = 1;
+		else if ((*p & 0xE0) == 0xC0) clen = 2;
+		else if ((*p & 0xF0) == 0xE0) clen = 3;
+		else if ((*p & 0xF8) == 0xF0) clen = 4;
+
+		/* Verify continuation bytes exist before advancing. */
+		for (size_t k = 1; k < clen; k++) {
+			if (p[k] == '\0') {
+				clen = k;
+				break;
+			}
+		}
+
+		if (chars >= max_chars || bytes + clen + 4 >= dstsz) {
+			dst[bytes] = '\0';
+			return 1;
+		}
+		memcpy(dst + bytes, p, clen);
+		bytes += clen;
+		p += clen;
+		chars++;
+	}
+	dst[bytes] = '\0';
+	return 0;
+}
+
 int
 module_window(Bar *b, int x, int y, int h, int max_w)
 {
@@ -419,24 +443,30 @@ module_window(Bar *b, int x, int y, int h, int max_w)
 	if (x == MEASURE_X)
 		return text_width(b, b->title);
 
-	char shown[512];
-	snprintf(shown, sizeof shown, "%s", b->title);
+	/* On narrow screens (e.g. portrait tablets) the gap between left and right
+	 * clusters can collapse; do not draw a title over neighbouring pills. */
+	if (max_w <= 24)
+		return 0;
 
-	/* waybar's max-length 60, then fit to the available width by dropping one
-	 * character at a time. */
-	if (strlen(shown) > 60) {
-		shown[57] = '\0';
-		strcat(shown, "...");
+	char base[512];
+	char shown[520];
+	int truncated = utf8_copy_limit(b->title, base, sizeof base, 57);
+	size_t blen = strlen(base);
+
+	if (truncated)
+		snprintf(shown, sizeof shown, "%s...", base);
+	else
+		snprintf(shown, sizeof shown, "%s", base);
+
+	while (text_width(b, shown) > max_w && blen > 0) {
+		blen = utf8_drop_last(base, blen);
+		if (blen == 0)
+			return 0;
+		snprintf(shown, sizeof shown, "%s...", base);
 	}
-	while (text_width(b, shown) > max_w && strlen(shown) > 4) {
-		size_t len = strlen(shown);
-		if (len >= 4 && strcmp(shown + len - 3, "...") == 0)
-			shown[len - 4] = '\0';
-		else
-			shown[len - 1] = '\0';
-		if (strcmp(shown + strlen(shown) - 3, "...") != 0)
-			strcat(shown, "...");
-	}
+
+	if (text_width(b, shown) > max_w)
+		return 0;
 
 	int tw = text_width(b, shown);
 	draw_text(b, x - tw / 2, y, shown, C_TEXT);

@@ -248,7 +248,7 @@ tui_menu() {
 			printf '\n  %sNothing selected.%s\n' "${C_RED}" "${C_RESET}"
 			sleep 1
 			;;
-		q|Q|quit|exit|n|no)
+		q|Q|quit|exit)
 			printf '\n'
 			ui_dim "cancelled by user"
 			exit 0
@@ -263,7 +263,7 @@ tui_menu() {
 		a|A|all)
 			CORE=1 APPS=1 GTK_THEME=1 ICONS=1 WALLPAPER=1 DOTS=1 SESSION=1 SHELLFX=1 SDDM=1
 			;;
-		none|none!)
+		n|N|none|none!)
 			CORE=0 APPS=0 GTK_THEME=0 ICONS=0 WALLPAPER=0 DOTS=0 SESSION=0 SHELLFX=0 SDDM=0
 			;;
 		*)

@@ -1,15 +1,17 @@
 /* Wayland Everforest bar - shared definitions.
  *
- * This is a native Wayland rewrite of the X11 cairo bar (assets/bar-c). The
+ * This is a native Wayland rewrite of the X11 cairo bar (assets/bar-i3). The
  * X11 version cannot run under sway: it samples the wallpaper with
  * XGetImage(RootWindow()), which XWayland refuses (BadMatch) because a Wayland
  * compositor never hands out root-window pixels.
  *
  * Layout of the program:
- *   wl.c      - protocol plumbing: registry, shm pool, layer surface, input
- *   draw.c    - cairo/pango drawing helpers (ported from bar-c)
+ *   wl.c      - protocol plumbing: registry, double-buffered shm, layer surface
+ *   draw.c    - cairo/pango drawing helpers (ported from bar-i3)
  *   modules.c - the bar's modules (workspace pills, title, CPU graph, ...)
- *   bar.c     - state, main loop, event dispatch
+ *   util.c    - process spawning, dual-socket sway IPC, JSON tree traversal
+ *   tooltip.c - asynchronous non-blocking layer-shell hover tooltip
+ *   bar.c     - state, poll event loop, pointer + native wl_touch dispatch
  */
 #pragma once
 
@@ -17,8 +19,8 @@
 #include <pango/pangocairo.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include <wayland-client.h>
-#include <xkbcommon/xkbcommon.h>
 
 #include "wlr-layer-shell-client.h"
 
@@ -82,6 +84,12 @@
 #define TICK_CLOCK_MS   1000
 #define TICK_NETWORK_MS 3000
 
+/* Touch interaction timings and tolerances. */
+#define TOUCH_LONG_PRESS_MS 500
+#define TOUCH_TAP_FLASH_MS  140
+#define TOUCH_SLOP_PX       16
+#define TOUCH_HIT_PAD_X     6
+
 /* ---- palette (Everforest, matching the X11 bar) ----------------------- */
 #define RGB(r, g, b) ((double)(r) / 255.0), ((double)(g) / 255.0), ((double)(b) / 255.0)
 #define C_BAR        RGB(0x17, 0x1b, 0x1c)
@@ -104,10 +112,22 @@
 #define PANEL_RADIUS  12.0
 
 /* Transparency presets, matching the i3 rice's bar.json values so the two
- * desktops look the same. Selected by $BAR_WL_OPACITY, else "solid". */
+ * desktops look the same. Selected by $BAR_WL_OPACITY, else bar.conf, else "solid". */
 #define OPACITY_SOLID 1.00
 #define OPACITY_SOFT  0.82
 #define OPACITY_CLEAR 0.35
+
+#define WL_NUM_BUFFERS 2
+
+struct wl_shm_buf {
+	struct wl_buffer *buffer;
+	void *data;
+	size_t size;
+	int width;
+	int height;
+	int busy;
+	uint64_t gen;
+};
 
 /* ---- protocol globals we care about ---------------------------------- */
 struct wl_state {
@@ -117,28 +137,26 @@ struct wl_state {
 	struct wl_shm *shm;
 	struct wl_seat *seat;
 	struct wl_pointer *pointer;
-	struct wl_keyboard *keyboard;
+	struct wl_touch *touch;
 	struct zwlr_layer_shell_v1 *layer_shell;
 
 	/* One surface; the bar only ever has one. */
 	struct wl_surface *surface;
 	struct zwlr_layer_surface_v1 *layer_surface;
-	struct wl_buffer *buffer;
-	void *shm_data;
-	size_t shm_size;
+	struct wl_shm_buf bufs[WL_NUM_BUFFERS];
+	uint64_t canvas_gen;
 
 	int width;          /* surface width in px, from the compositor */
 	int height;         /* WINDOW_HEIGHT */
 	int configured;
+	int resized;        /* set by ls_configure when dimensions change */
 
-	/* Frame throttling: a callback is armed after each commit and the next
-	 * frame is only submitted once the compositor says it is ready. */
+	/* Frame throttling: a callback is armed after each partial commit and the
+	 * next frame is only submitted once the compositor says it is ready (or
+	 * after a safety timeout if occluded/DPMS). */
 	struct wl_callback *frame_cb;
 	int frame_ready;
-
-	struct xkb_context *xkb_ctx;
-	struct xkb_keymap *xkb_keymap;
-	struct xkb_state *xkb_state;
+	unsigned long frame_cb_ms;
 
 	/* Pointer state, absolute surface coordinates. */
 	double pointer_x, pointer_y;
@@ -149,9 +167,9 @@ struct wl_state {
 /* ---- click regions (ported from the X11 bar) ------------------------- */
 typedef struct {
 	int x, y, w, h;
-	char *left;      /* command for button 1 */
+	char *left;      /* command for button 1 / short tap */
 	char *middle;    /* button 2 */
-	char *right;     /* button 3 */
+	char *right;     /* button 3 / long press */
 	char *tip;       /* tooltip text */
 } HitRegion;
 
@@ -172,8 +190,6 @@ typedef struct {
 
 	cairo_surface_t *surface;
 	cairo_t *cr;
-	cairo_surface_t *baseline;
-	int baseline_valid;
 
 	HitRegion regions[64];
 	int region_count;
@@ -183,6 +199,16 @@ typedef struct {
 	unsigned long pressed_until;
 	int hb_x, hb_y, hb_w, hb_h;   /* hover veil rect */
 	int fb_x, fb_y, fb_w, fb_h;   /* press veil rect */
+
+	/* Native wl_touch tracking for single-finger tap & long-press right-click. */
+	int touch_active;
+	int32_t touch_id;
+	double touch_start_x, touch_start_y;
+	double touch_cur_x, touch_cur_y;
+	unsigned long touch_down_ms;
+	int touch_region;
+	int touch_moved_out;
+	int touch_long_fired;
 
 	/* sysinfo band, repainted on its own cadence */
 	int graph_x, graph_y, graph_w, graph_h;
@@ -220,41 +246,29 @@ typedef struct {
 	int tip_suppress;    /* region whose tooltip was just dismissed */
 
 	unsigned long last_ws, last_clock, last_sysinfo, last_network;
-	unsigned long ws_fast_until;
+	unsigned long last_ipc_retry;
 
-	/* Set when the focused window's title changed; cleared by the draw loop.
-	 * A title change is invisible to the other repaint triggers: switching
-	 * between two windows in the same workspace changes neither the workspace
-	 * list nor the CPU graph. */
+	/* Dirty flags that require a full bar_draw(). */
 	int title_dirty;
-
-	/* Set when the clock text actually changed, i.e. once a minute.
-	 *
-	 * The clock is not part of the CPU graph, so the per-tick
-	 * bar_draw_graph_only() never repainted it: the time sat at whatever it was
-	 * when the bar last did a full draw, and only a hover or a workspace switch
-	 * refreshed it. Tracking the change here gives the clock its own repaint
-	 * trigger without redrawing the whole bar on every one-second tick. */
 	int clock_dirty;
+	int mem_dirty;
+	int network_dirty;
+	int full_dirty;
 
-	/* The popup this bar opened, if any.
-	 *
-	 * wofi/rofi run as their own processes and take an exclusive keyboard grab,
-	 * so the bar cannot see whether one is open. Tracking the child lets a
-	 * second click on the same control close it, and a click on a different
-	 * control replace it - without that, every click stacked another menu. */
+	/* The popup this bar opened, if any. Tracked by command string so adding
+	 * or removing workspaces (which shifts region indices) never confuses
+	 * toggle state. */
 	pid_t popup_pid;      /* process group leader, 0 = none */
-	int popup_region;     /* which control opened it, -1 = none */
+	char popup_cmd[256];  /* command that opened it */
 } Bar;
 
 /* ---- cross-file API --------------------------------------------------- */
 /* wl.c */
 int  wl_init(struct wl_state *w, int width, int height);
-int  wl_create_buffer(struct wl_state *w);
-void wl_commit(struct wl_state *w);
-void wl_commit_rect(struct wl_state *w, int x, int y, int width, int height);
-int  wl_frame_ready(struct wl_state *w);
-int  wl_dispatch(struct wl_state *w, int timeout_ms);
+int  wl_commit_full(struct wl_state *w, const void *src, int stride);
+int  wl_commit_rect(struct wl_state *w, const void *src, int stride,
+                    int x, int y, int width, int height);
+int  wl_frame_ready(struct wl_state *w, unsigned long now);
 void wl_finish(struct wl_state *w);
 
 /* draw.c */
@@ -272,11 +286,13 @@ int  text_width(Bar *b, const char *utf8);
 int  text_width_sized(Bar *b, const char *utf8, int size, int weight);
 void draw_feedback(Bar *b, int x, int y, int w, int h, double radius, double alpha);
 void draw_ethernet(Bar *b, int x, int y, int w, int h,
-               double r, double g, double bl);
+                   double r, double g, double bl);
 void draw_wifi(Bar *b, int x, int y, int w, int h,
                double r_top, double g_top, double bl_top,
                double r_mid, double g_mid, double bl_mid,
                double r_dot, double g_dot, double bl_dot);
+void draw_reset_layout(void);
+void draw_cleanup(void);
 
 /* modules.c */
 int  module_workspaces(Bar *b, int x, int y, int h);
@@ -308,6 +324,9 @@ int  sway_subscribe(void);
 int  sway_fd(void);
 int  sway_pending(void);
 void sway_read_event(void);
+void sway_close_events(void);
+/* Returns 0 when a focused client was found, 1 when no client is focused
+ * (e.g. empty workspace), and -1 on IPC error. */
 int  sway_get_active_app(char *out, size_t outsz, char *cls, size_t clssz);
 
 /* tooltip.c */

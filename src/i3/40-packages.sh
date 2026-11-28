@@ -14,7 +14,13 @@ PKGS_CORE=(
 	rofi dunst feh xwallpaper picom
 	# desktop plumbing
 	dbus dbus-user-session libpam-systemd polkitd lxpolkit brightnessctl playerctl
-	network-manager pipewire wireplumber pulseaudio-utils
+	# pipewire-pulse answers the PulseAudio protocol. Without it pavucontrol
+	# and the bar's volume control sit on "establishing connection to
+	# PulseAudio" forever: pipewire speaks its own protocol only, the client
+	# waits silently, and no error is shown. It is not a dependency of
+	# pipewire, so --no-install-recommends never brings it in.
+	network-manager pipewire pipewire-pulse wireplumber pulseaudio-utils
+	pipewire-alsa libspa-0.2-jack
 	fonts-jetbrains-mono fonts-font-awesome fonts-dejavu-core fonts-noto-color-emoji
 	adwaita-icon-theme libglib2.0-bin gsettings-desktop-schemas xdg-user-dirs
 	gtk2-engines-murrine gnome-themes-extra librsvg2-common libgtk-3-bin

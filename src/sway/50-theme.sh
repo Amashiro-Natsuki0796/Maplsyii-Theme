@@ -234,7 +234,7 @@ fix_one() {
 	grep -v -e '^gtk-theme-name=' -e '^gtk-icon-theme-name=' "$f" >"$tmp" 2>/dev/null || : >"$tmp"
 	case "$(head -1 "$tmp" 2>/dev/null)" in
 	'[Settings]') : ;;
-	*) sed -i '1i [Settings]' "$tmp" 2>/dev/null || printf '[Settings]\n' | cat - "$tmp" >"$tmp.2" && mv "$tmp.2" "$tmp" ;;
+	*) sed -i '1i [Settings]' "$tmp" 2>/dev/null || { printf '[Settings]\n' | cat - "$tmp" >"$tmp.2" && mv "$tmp.2" "$tmp"; } ;;
 	esac
 	printf 'gtk-theme-name=%s\ngtk-icon-theme-name=%s\n' "$theme" "$icons" >>"$tmp"
 	mv "$tmp" "$f"

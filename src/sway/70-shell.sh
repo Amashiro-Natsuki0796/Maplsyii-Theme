@@ -225,25 +225,23 @@ show_history() {
 
 	command -v wofi >/dev/null 2>&1 || exit 0
 
-	# Index file: one line per rendered row, holding the 1-based record number
-	# so a click can be mapped back to the full record. wofi returns only the
-	# text of the chosen row, so the row and the record must stay in step.
 	rows=$(mktemp 2>/dev/null) || exit 0
-	index=$(mktemp 2>/dev/null) || { rm -f "${rows}"; exit 0; }
+	records=$(mktemp 2>/dev/null) || { rm -f "${rows}"; exit 0; }
+	detail=""
 	# shellcheck disable=SC2064
-	trap 'rm -f "${rows}" "${index}"' EXIT INT TERM
+	trap 'rm -f "${rows}" "${records}" "${detail}"' EXIT INT TERM
 
 	# Newest first, capped so the menu stays usable.
-	tac "${history}" 2>/dev/null | head -100 | awk -F'\t' '
+	tac "${history}" 2>/dev/null | head -100 >"${records}"
+
+	awk -F'\t' '
 		function flatten(s) {
 			# The logger escaped newlines as the two characters \ n.
 			gsub(/\\n/, " ", s)
 			gsub(/\\t/, " ", s)
 			return s
 		}
-		BEGIN { n = 0 }
 		{
-			n++
 			ts = $1; app = $2; sum = $3; body = $4
 			when = strftime("%H:%M", ts)
 			if (when == "") when = "--:--"
@@ -254,14 +252,8 @@ show_history() {
 			if (text != "" && text != title) line = title " — " text
 			if (length(line) > 108) line = substr(line, 1, 105) "..."
 			printf "%s  %s\n", when, line
-			# Remember which record this row belongs to, and keep the raw text.
-			printf "%d\n", n
 		}
-	' >"${rows}" 2>/dev/null
-
-	# Keep the records in the same order as the rows for lookup by number.
-	records=$(mktemp 2>/dev/null) || { rm -f "${rows}" "${index}"; exit 0; }
-	tac "${history}" 2>/dev/null | head -100 >"${records}"
+	' "${records}" >"${rows}" 2>/dev/null
 
 	[ -s "${rows}" ] || { notify "No notifications yet"; }
 
@@ -513,6 +505,7 @@ awk -v pad="$pad" -v cols="$COLS" -v points="$POINTS" '
 		# Braille bit for (dotcol,dotrow) inside one cell.
 		bit[0,0]=1; bit[0,1]=2; bit[0,2]=4; bit[0,3]=64
 		bit[1,0]=8; bit[1,1]=16; bit[1,2]=32; bit[1,3]=128
+		blankcell = sprintf("%c%c%c", 226, 160, 128)
 		n = 0
 		total_levels = 12
 	}
@@ -559,7 +552,7 @@ awk -v pad="$pad" -v cols="$COLS" -v points="$POINTS" '
 		first = 0
 		for (i = 0; i < 3; i++) {
 			blank = 1
-			for (j = 1; j <= length(lines[i]); j++)
+			for (j = 1; j <= length(lines[i]); j += 3)
 				if (substr(lines[i], j, 3) != blankcell) { blank = 0; break }
 			if (!blank) { first = i; break }
 			first = i + 1
@@ -595,10 +588,10 @@ CPUG
 
 		# Build deps: the protocol scanner and the library headers.
 		if ! command -v wayland-scanner >/dev/null 2>&1 ||
-		   ! pkg-config --exists wayland-client cairo pangocairo xkbcommon 2>/dev/null; then
+		   ! pkg-config --exists wayland-client cairo pangocairo 2>/dev/null; then
 			ui_step "installing the Wayland build dependencies"
 			apt_install "Wayland dev" wayland-protocols libwayland-dev \
-				libxkbcommon-dev libcairo2-dev libpango1.0-dev \
+				libcairo2-dev libpango1.0-dev \
 				|| { ui_err "the C bar cannot be built without them"; return 1; }
 		fi
 
@@ -724,7 +717,17 @@ def main():
     # scrim came out as a flat dark rectangle, hiding the very backdrop the
     # blur was supposed to frost. A floating window of output size keeps the
     # ARGB path intact, so the scrim blends with the windows below.
-    geom = win.get_screen().get_monitor_geometry(0)
+    display = Gdk.Display.get_default()
+    geom = None
+    if display is not None:
+        mon = display.get_primary_monitor() or display.get_monitor(0)
+        if mon is not None:
+            geom = mon.get_geometry()
+    if geom is None:
+        try:
+            geom = win.get_screen().get_monitor_geometry(0)
+        except Exception:
+            geom = None
     if geom is not None:
         win.set_default_size(geom.width, geom.height)
         win.move(geom.x, geom.y)
@@ -735,7 +738,6 @@ def main():
         win.set_visual(visual)
     win.set_app_paintable(True)
 
-
     prov = Gtk.CssProvider()
     prov.load_from_data(CSS)
     Gtk.StyleContext.add_provider_for_screen(
@@ -743,6 +745,10 @@ def main():
 
     scrim = Gtk.EventBox()
     scrim.override_background_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(*SCRIM))
+    scrim.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+    # Tapping or clicking anywhere on the scrim outside the tiles closes the
+    # menu - essential on touchscreens where there is no physical Escape key.
+    scrim.connect("button-press-event", lambda _w, _e: (Gtk.main_quit(), True)[1])
     win.add(scrim)
 
     grid = Gtk.Grid()
@@ -785,14 +791,7 @@ def main():
         return False
 
     win.connect("key-press-event", on_key)
-    def _cleanup(*_a):
-        try:
-            os.unlink(lock)
-        except Exception:
-            pass
-        Gtk.main_quit()
-
-    win.connect("destroy", _cleanup)
+    win.connect("destroy", lambda *_a: Gtk.main_quit())
     GLib.timeout_add_seconds(60, lambda: (Gtk.main_quit(), False)[1])
     win.show_all()
     Gtk.main()
@@ -988,7 +987,7 @@ show_wired_menu() {
 	conn=$(nmcli -t -f GENERAL.CONNECTION device show "$dev" 2>/dev/null |
 		cut -d: -f2- | head -1)
 	ip=$(nmcli -t -f IP4.ADDRESS device show "$dev" 2>/dev/null |
-		cut -d: -f3 | head -1)
+		cut -d: -f2- | cut -d/ -f1 | head -1)
 
 	if printf '%s' "$state" | grep -q "connected"; then
 		label="Ethernet  $dev   ${ip:-no address}"
@@ -1230,7 +1229,7 @@ do_config() {
 	done
 	if [ -z "${osk_bin}" ]; then
 		osk_state="not installed"
-	elif pgrep -f "$(basename "${osk_bin}")" >/dev/null 2>&1; then
+	elif pgrep -x "$(basename "${osk_bin}")" >/dev/null 2>&1; then
 		osk_state="on"
 	else
 		osk_state="off"
@@ -1292,7 +1291,8 @@ Close"
 		# Delegated to the toggle tool so the logic lives in one place.
 		if command -v sway-everforest-osk >/dev/null 2>&1; then
 			sway-everforest-osk >/dev/null 2>&1
-			if pgrep -f "$(basename "${osk_bin}")" >/dev/null 2>&1; then
+			sleep 0.15
+			if pgrep -x "$(basename "${osk_bin}")" >/dev/null 2>&1; then
 				say "Screen keyboard on" 1500 0
 			else
 				say "Screen keyboard off" 1500 0
@@ -1498,7 +1498,6 @@ The log is one record per line, tab separated:
 
 import os
 import subprocess
-import sqlite3
 import sys
 import time
 
@@ -1555,6 +1554,17 @@ def escape_field(value: str) -> str:
     )
 
 
+def _ends_with_unescaped_quote(text: str) -> bool:
+    if not text.endswith('"'):
+        return False
+    bs = 0
+    i = len(text) - 2
+    while i >= 0 and text[i] == "\\":
+        bs += 1
+        i -= 1
+    return (bs % 2) == 0
+
+
 class NotifyParser:
     """Turn dbus-monitor's line-oriented output into notification records."""
 
@@ -1594,7 +1604,7 @@ class NotifyParser:
 
         if self.in_string:
             # Continuation of a multi-line string.
-            if line.endswith('"') and line.count('"') % 2 == 1:
+            if _ends_with_unescaped_quote(line):
                 self.buffer.append(line[:-1])
                 self.strings.append(unescape("\n".join(self.buffer)))
                 self.buffer = []
@@ -1607,7 +1617,7 @@ class NotifyParser:
 
         if line.startswith(self.STRING_PREFIX):
             payload = line[len(self.STRING_PREFIX):]
-            if payload.endswith('"') and payload.count('"') % 2 == 1:
+            if _ends_with_unescaped_quote(payload):
                 self.strings.append(unescape(payload[:-1]))
                 # Notify's four plain strings are app, icon, summary, body. The
                 # body is the last thing this tool needs, and waiting for the
@@ -1759,7 +1769,7 @@ fi
 WVKBD_ARGS="-L 200 -H 200"
 
 running() {
-	pgrep -f "$(basename "${BIN}")" >/dev/null 2>&1
+	pgrep -x "$(basename "${BIN}")" >/dev/null 2>&1
 }
 
 case "${1:-toggle}" in
@@ -1767,11 +1777,11 @@ show)
 	running || setsid "${BIN}" ${WVKBD_ARGS} >/dev/null 2>&1 &
 	;;
 hide)
-	pkill -f "$(basename "${BIN}")" 2>/dev/null || true
+	pkill -x "$(basename "${BIN}")" 2>/dev/null || true
 	;;
 toggle|*)
 	if running; then
-		pkill -f "$(basename "${BIN}")" 2>/dev/null || true
+		pkill -x "$(basename "${BIN}")" 2>/dev/null || true
 	else
 		setsid "${BIN}" ${WVKBD_ARGS} >/dev/null 2>&1 &
 	fi
@@ -1874,18 +1884,24 @@ vendor_name() {
 }
 
 has_atomic() {
-	python3 - /dev/dri/card0 <<'PY' 2>/dev/null
-import ctypes, ctypes.util, os, sys
+	python3 - <<'PY' 2>/dev/null
+import ctypes, ctypes.util, glob, os, sys
 lib = ctypes.util.find_library("drm")
 if not lib:
     sys.exit(1)
 drm = ctypes.CDLL(lib)
-fd = os.open(sys.argv[1], os.O_RDWR)
-try:
-    # DRM_CLIENT_CAP_ATOMIC = 3
-    sys.exit(0 if drm.drmSetClientCap(fd, 3, 1) == 0 else 1)
-finally:
-    os.close(fd)
+for path in sorted(glob.glob("/dev/dri/card*")):
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        continue
+    try:
+        # DRM_CLIENT_CAP_ATOMIC = 3
+        if drm.drmSetClientCap(fd, 3, 1) == 0:
+            sys.exit(0)
+    finally:
+        os.close(fd)
+sys.exit(1)
 PY
 }
 

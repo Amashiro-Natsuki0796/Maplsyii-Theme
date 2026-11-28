@@ -97,6 +97,28 @@ preflight() {
 		return 0
 	fi
 
+	# Create (or repair) standard XDG user directories owned by TARGET_USER
+	# before root touches anything inside ~/.local or ~/.config. Otherwise
+	# `mkdir -p ~/.local/state/sway-everforest` leaves ~/.local and
+	# ~/.local/state owned by root:root (0755), causing every `as_user` step
+	# (notably Zen Browser writing ~/.local/bin and ~/.local/share/applications)
+	# to fail with Permission denied.
+	local xdg_d
+	for xdg_d in \
+		"${HOME_DIR}/.config" \
+		"${HOME_DIR}/.cache" \
+		"${HOME_DIR}/.local" \
+		"${HOME_DIR}/.local/bin" \
+		"${HOME_DIR}/.local/share" \
+		"${HOME_DIR}/.local/share/applications" \
+		"${HOME_DIR}/.local/state"; do
+		if [[ ! -d "${xdg_d}" ]]; then
+			install -d -o "${TARGET_USER}" -g "${TARGET_GROUP}" -m 755 "${xdg_d}"
+		elif [[ "$(stat -c '%u' "${xdg_d}" 2>/dev/null || echo '')" == "0" ]]; then
+			chown "${TARGET_USER}:${TARGET_GROUP}" "${xdg_d}"
+		fi
+	done
+
 	mkdir -p "${STATE_DIR}/backups"
 	touch "${LOG_FILE}"
 	chown_user "${STATE_DIR}"

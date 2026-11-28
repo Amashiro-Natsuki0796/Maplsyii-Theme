@@ -253,6 +253,7 @@ uninstall_tidy_dirs() {
 	local d
 	for d in \
 		"${HOME_DIR}/.config/sway" \
+		"${HOME_DIR}/.config/i3-everforest" \
 		"${HOME_DIR}/.config/waybar" \
 		"${HOME_DIR}/.config/alacritty" \
 		"${HOME_DIR}/.config/foot" \
@@ -263,6 +264,7 @@ uninstall_tidy_dirs() {
 		[[ -d "${d}" ]] || continue
 		rmdir "${d}" 2>/dev/null && ui_dim "removed empty ${d}"
 	done
+	rm -rf /usr/local/src/i3-everforest-bar-wl 2>/dev/null || true
 	rm -f /usr/share/backgrounds/sway-everforest.jpg 2>/dev/null
 	sddm_uninstall_restore 2>/dev/null || true
 	return 0
