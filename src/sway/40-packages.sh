@@ -7,7 +7,7 @@
 PKGS_CORE=(
 	sway foot wofi swaybg swayidle swaylock mako-notifier weston
 	grim slurp wl-clipboard xwayland xdg-desktop-portal-wlr xdg-desktop-portal-gtk
-	dbus dbus-x11 dbus-user-session libpam-systemd polkitd lxpolkit brightnessctl playerctl
+	dbus dbus-x11 dbus-user-session libpam-systemd polkitd pkexec mate-polkit mate-polkit-bin brightnessctl playerctl
 	# pipewire-pulse is what answers the PulseAudio protocol. Without it
 	# pavucontrol sits on "establishing connection to PulseAudio" forever: the
 	# client looks for a server speaking that protocol, pipewire alone does not,
@@ -57,8 +57,11 @@ PKGS_FILEMANAGER_DEPS=(
 	xarchiver
 	7zip             # 7z support behind xarchiver
 	udisks2          # mount/eject removable media
-	polkitd          # authorization for those mount operations
-	lxpolkit         # polkit authentication agent for the sway session
+	# polkitd, pkexec and the authentication agent are not listed here: they
+	# are desktop infrastructure rather than file-manager extras, so they live
+	# in PKGS_CORE. Keeping them here meant a core-only install had no polkit
+	# agent at all, and every GUI program that needs authorization (udisks2,
+	# pkexec, gvfs) failed to raise a dialog.
 	gvfs             # trash, network and mtp volumes
 	gvfs-backends
 	gvfs-fuse
@@ -126,6 +129,17 @@ apt_install() {
 	apt_update_once
 	if ! apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confdef \
 		-o Dpkg::Options::=--force-confold "${need[@]}" >>"${LOG_FILE}" 2>&1; then
+		# A version conflict with a leftover sid runtime is recoverable: widen
+		# the pin for exactly those packages and try once more. Anything else
+		# (a genuinely missing package, no network) keeps the plain failure.
+		if apt_rescue_version_conflict "${LOG_FILE}" "${need[@]}"; then
+			ui_dim "  retrying with the widened pin"
+			if apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confdef \
+				-o Dpkg::Options::=--force-confold "${need[@]}" >>"${LOG_FILE}" 2>&1; then
+				ui_ok "${label}: done"
+				return 0
+			fi
+		fi
 		ui_err "apt could not install: ${need[*]}"
 		ui_dim "  see ${LOG_FILE}"
 		return 1
@@ -200,17 +214,134 @@ SWAYFX_URL="https://codeload.github.com/WillPower3309/swayfx/tar.gz/refs/tags/${
 #  A pin file keeps that promise. Packages matching libwlroots-0.20* and
 #  scenefx* prefer sid (990), everything else prefers trixie (900) and sid sits
 #  at 100 - the standard "sid is available but almost never chosen" setup.
+# ---------------------------------------------------------------------
+#  Rescue: a -dev package that cannot be installed because a newer runtime is
+#  already present
+# ---------------------------------------------------------------------
+#  A machine that once had the sid source enabled can keep the runtime libraries
+#  from it after the source is removed - libwayland 1.26 and libpango 1.58 are
+#  common leftovers. The matching -dev packages then come from trixie, where
+#  they still point at 1.23 and 1.56, and apt refuses the transaction:
+#
+#    libwayland-dev : Depends libwayland-cursor0 (= 1.23.1-3)
+#                     but 1.26.0-1 is to be installed
+#
+#  apt_install has no way out of that on its own: the pin that would let the
+#  newer -dev packages through is not there any more. This detects the shape of
+#  the failure and re-adds a narrow sid pin so the matching versions can come
+#  in.
+#
+#  Only the packages named in the error are widened, not the whole archive, and
+#  the usual priorities stay in place for everything else.
+apt_rescue_version_conflict() {
+	local log="$1"
+	shift
+	local -a want=("$@")
+
+	# The signature of a version conflict, as opposed to a network failure or a
+	# missing package name.
+	grep -qE "but .* is to be installed|is not going to be installed|held broken packages" \
+		"${log}" 2>/dev/null || return 1
+
+	ui_dim "  apt reports a version conflict; widening the sid pin for these packages"
+
+	# What the error names as already-present-but-too-new.
+	local -a pinned=()
+	local pkg
+	for pkg in $(grep -oE "Depends: [a-z0-9.+-]+" "${log}" 2>/dev/null |
+		awk '{print $2}' | sort -u); do
+		pinned+=("${pkg}")
+	done
+	for pkg in "${want[@]}"; do pinned+=("$(apt_cleanup_name "${pkg}")"); done
+	[[ ${#pinned[@]} -eq 0 ]] && return 1
+
+	if [[ ! -f "${SID_SOURCE}" ]]; then
+		cat >"${SID_SOURCE}" <<'EOF'
+# Added by the Sway Everforest installer (version-conflict rescue).
+deb http://deb.debian.org/debian sid main
+EOF
+		register_file "${SID_SOURCE}"
+		SID_SOURCE_ADDED=1
+	fi
+
+	# Rewrite the pin so the rescued packages and their -dev counterparts prefer
+	# sid. Everything else keeps the normal 900/100 split.
+	{
+		printf 'Package: *\nPin: release a=stable\nPin-Priority: 900\n\n'
+		printf 'Package: *\nPin: release a=unstable\nPin-Priority: 100\n\n'
+		# Naming a package that does not exist is harmless to apt but makes the
+		# pin confusing to read, so both halves are only added when the name
+		# actually exists in some configured suite.
+		local list=""
+		local add
+		for pkg in "${pinned[@]}"; do
+			[[ -n "${pkg}" ]] || continue
+			for add in "${pkg}" "${pkg%-dev}-dev" "${pkg}-dev"; do
+				# Collapse to one of the two real shapes.
+				case "${add}" in
+				*-dev-dev) continue ;;
+				esac
+				apt-cache show "${add}" >/dev/null 2>&1 || continue
+				case " ${list} " in
+				*" ${add} "*) continue ;;
+				esac
+				list="${list}${list:+ }${add}"
+			done
+		done
+		[[ -z "${list}" ]] && return 1
+		printf 'Package: %s\nPin: release a=unstable\nPin-Priority: 990\n' "${list}"
+	} >"${SID_PIN}" 2>/dev/null || return 1
+	register_file "${SID_PIN}"
+
+	APT_UPDATED=0
+	apt_update_once
+	return 0
+}
+
 SID_SOURCE="/etc/apt/sources.list.d/everforest-sid.list"
 SID_PIN="/etc/apt/preferences.d/everforest-sid.pin"
 
-# Set to 1 once the source is wanted; cleanup() removes it again if the build
-# never finished. Declared here so `set -u` is happy when they are read.
+# Track whether this run created the temporary sid source/pin files. They are
+# ALWAYS removed as soon as swayfx finishes building (and by cleanup() on any
+# early exit) so a subsequent `apt upgrade` can never pull sid packages.
 SID_SOURCE_ADDED="${SID_SOURCE_ADDED:-0}"
+SID_PIN_ADDED="${SID_PIN_ADDED:-0}"
 SWAYFX_INSTALLED="${SWAYFX_INSTALLED:-0}"
+
+sid_source_remove() {
+	local removed=0
+	if [[ ${SID_SOURCE_ADDED:-0} -eq 1 && -f "${SID_SOURCE}" ]]; then
+		rm -f "${SID_SOURCE}" 2>/dev/null || true
+		removed=1
+	elif [[ -f "${SID_SOURCE}" ]] && grep -q '^# Added by the Sway Everforest installer\.' "${SID_SOURCE}" 2>/dev/null; then
+		rm -f "${SID_SOURCE}" 2>/dev/null || true
+		removed=1
+	fi
+	if [[ ${SID_PIN_ADDED:-0} -eq 1 && -f "${SID_PIN}" ]]; then
+		rm -f "${SID_PIN}" 2>/dev/null || true
+		removed=1
+	elif [[ -f "${SID_PIN}" ]] && grep -q '^# Added by the Sway Everforest installer\.' "${SID_PIN}" 2>/dev/null; then
+		rm -f "${SID_PIN}" 2>/dev/null || true
+		removed=1
+	fi
+	SID_SOURCE_ADDED=0
+	SID_PIN_ADDED=0
+
+	if [[ ${removed} -eq 1 ]]; then
+		ui_dim "  removed temporary sid apt source and pin"
+		APT_UPDATED=0
+		if command -v timeout >/dev/null 2>&1; then
+			timeout 120 apt-get update -qq >>"${LOG_FILE}" 2>&1 || true
+		else
+			apt-get update -qq >>"${LOG_FILE}" 2>&1 || true
+		fi
+	fi
+	return 0
+}
 
 sid_source_ensure() {
 	if [[ ${OPT_DRY_RUN} -eq 1 ]]; then
-		ui_dim "would add a pinned sid source for the wlroots/scenefx headers"
+		ui_dim "would add a temporary pinned sid source for the wlroots/scenefx headers"
 		return 0
 	fi
 
@@ -219,7 +350,7 @@ sid_source_ensure() {
 		return 0
 	fi
 
-	ui_step "adding a pinned sid source for the swayfx build headers"
+	ui_step "adding a temporary pinned sid source for the swayfx build headers"
 
 	if [[ ! -f "${SID_SOURCE}" ]]; then
 		# https, not http: the mirrors time out over plain http on some
@@ -227,14 +358,10 @@ sid_source_ensure() {
 		cat >"${SID_SOURCE}" <<'EOF'
 # Added by the Sway Everforest installer.
 #
-# Only the wlroots 0.20 and scenefx 0.5 development packages are taken from
-# sid; the pin file below makes sure nothing else is. Delete this file and the
-# pin to return to a pure trixie system.
+# Temporary source used only while building swayfx; removed automatically once
+# the build completes.
 deb https://deb.debian.org/debian sid main
 EOF
-		register_file "${SID_SOURCE}"
-		# Only a file this run created may be removed by cleanup(). A source the
-		# user already had must survive a failed install.
 		SID_SOURCE_ADDED=1
 	fi
 
@@ -242,10 +369,14 @@ EOF
 		cat >"${SID_PIN}" <<'EOF'
 # Added by the Sway Everforest installer.
 #
-# trixie wins by default (900), sid is available but almost never selected
-# (100), and only the two packages swayfx needs prefer sid (990).
+# Temporary pin used only while building swayfx; removed automatically once
+# the build completes.
 Package: *
 Pin: release a=stable
+Pin-Priority: 900
+
+Package: *
+Pin: release n=trixie
 Pin-Priority: 900
 
 Package: *
@@ -256,7 +387,7 @@ Package: libwlroots-0.20* scenefx* libscenefx*
 Pin: release a=unstable
 Pin-Priority: 990
 EOF
-		register_file "${SID_PIN}"
+		SID_PIN_ADDED=1
 	fi
 
 	# Force a refresh even if apt-get update already ran earlier in this
@@ -417,6 +548,8 @@ swayfx_present() {
 swayfx_install() {
 	if swayfx_present; then
 		ui_dim "swayfx already installed ($(sway --version 2>/dev/null | head -1))"
+		# Clean up any leftover everforest-sid source from an earlier install.
+		[[ ${OPT_DRY_RUN} -eq 1 ]] || sid_source_remove
 		return 0
 	fi
 
@@ -527,8 +660,10 @@ swayfx_install() {
 	apt-mark hold sway >>"${LOG_FILE}" 2>&1 || true
 
 	# The compiler and headers have done their job; drop them so the machine is
-	# not left with a toolchain it never asked for.
+	# not left with a toolchain it never asked for, then remove the temporary
+	# sid apt source and refresh package lists so `apt upgrade` stays on stable.
 	swayfx_build_deps_remove
+	sid_source_remove
 
 	SWAYFX_INSTALLED=1
 	ui_ok "swayfx ${SWAYFX_VERSION} installed over /usr/bin/sway"

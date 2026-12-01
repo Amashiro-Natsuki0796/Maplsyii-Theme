@@ -155,16 +155,14 @@ cleanup() {
 	if [[ ${#SWAYFX_DEPS_ADDED[@]} -gt 0 ]]; then
 		swayfx_build_deps_remove 2>/dev/null || true
 	fi
-	# The pinned sid source is only useful while a build is in progress. If the
-	# run ended before swayfx was installed, leaving it behind would quietly turn
-	# this stable machine into one that can install sid packages at 100 pins -
-	# harmless in practice, but not what the user asked for, and confusing the
-	# next time apt suggests something from unstable.
-	#
-	# SID_SOURCE_ADDED is set by sid_source_ensure() only when it actually wrote
-	# the files, so a machine that already had them keeps them.
-	if [[ ${SID_SOURCE_ADDED:-0} -eq 1 && ${SWAYFX_INSTALLED:-0} -eq 0 ]]; then
-		rm -f "${SID_SOURCE}" "${SID_PIN}" 2>/dev/null || true
+	# Always remove the temporary sid source and pin if this run created them
+	# (whether the build succeeded, failed, or was interrupted by Ctrl-C) so a
+	# later `apt upgrade` can never pull unstable packages onto a stable machine.
+	if [[ ${SID_SOURCE_ADDED:-0} -eq 1 ]]; then
+		rm -f "${SID_SOURCE}" 2>/dev/null || true
+	fi
+	if [[ ${SID_PIN_ADDED:-0} -eq 1 ]]; then
+		rm -f "${SID_PIN}" 2>/dev/null || true
 	fi
 	# restore the cursor only if the TUI actually hid it
 	if [[ ${INTERACTIVE:-0} -eq 1 && -t 1 ]]; then
@@ -531,6 +529,52 @@ tui_summary() {
 #  Third page: extra software
 # ---------------------------------------------------------------------
 #  OPT keys for the optional applications. Each entry is "key|label|hint".
+# Non-interactive selection of the optional software page.
+#
+# The TUI needs a real terminal, so an unattended install (ssh without a pty,
+# CI, or `--yes`) could not choose these at all - the only way was to edit the
+# script. This maps the same 1-based numbers the TUI shows onto the switches.
+#
+#   --soft 145      Zen, Fcitx5, on-screen keyboard
+#   --soft all      everything
+#   --soft none     clear the selection
+#
+# An empty argument leaves the current selection alone, which is what a bare
+# `--soft` should mean rather than silently clearing everything.
+soft_select() {
+	local spec="$1" i k
+	[[ -z "${spec}" ]] && return 0
+
+	local -a keys=( zennb vlc obs fcitx osk )
+	local -a vars=( SOFT_ZENNB SOFT_VLC SOFT_OBS SOFT_FCITX SOFT_OSK )
+
+	case "${spec}" in
+	all)
+		for i in "${!keys[@]}"; do printf -v "${vars[$i]}" 1; done
+		return 0
+		;;
+	none)
+		for i in "${!keys[@]}"; do printf -v "${vars[$i]}" 0; done
+		return 0
+		;;
+	esac
+
+	# Digits and commas only: "145", "1,4,5" and "1 4 5" all work.
+	local digits
+	digits="$(printf '%s' "${spec}" | tr -cd '0-9')"
+	if [[ -z "${digits}" ]]; then
+		die "invalid --soft '${spec}' (use digits 1-5, all, or none)"
+	fi
+	for ((i = 0; i < ${#digits}; i++)); do
+		local n="${digits:$i:1}"
+		if [[ "${n}" == "0" || "${n}" -gt ${#keys[@]} ]]; then
+			die "invalid --soft '${spec}': there is no option ${n} (1-${#keys[@]})"
+		fi
+		printf -v "${vars[$((n - 1))]}" 1
+	done
+	return 0
+}
+
 OPT_SOFT_KEYS=( zennb vlc obs fcitx osk )
 SOFT_ZENNB=0
 SOFT_VLC=0
@@ -868,7 +912,7 @@ backup_path() {
 PKGS_CORE=(
 	sway foot wofi swaybg swayidle swaylock mako-notifier weston
 	grim slurp wl-clipboard xwayland xdg-desktop-portal-wlr xdg-desktop-portal-gtk
-	dbus dbus-x11 dbus-user-session libpam-systemd polkitd lxpolkit brightnessctl playerctl
+	dbus dbus-x11 dbus-user-session libpam-systemd polkitd pkexec mate-polkit mate-polkit-bin brightnessctl playerctl
 	# pipewire-pulse is what answers the PulseAudio protocol. Without it
 	# pavucontrol sits on "establishing connection to PulseAudio" forever: the
 	# client looks for a server speaking that protocol, pipewire alone does not,
@@ -918,8 +962,11 @@ PKGS_FILEMANAGER_DEPS=(
 	xarchiver
 	7zip             # 7z support behind xarchiver
 	udisks2          # mount/eject removable media
-	polkitd          # authorization for those mount operations
-	lxpolkit         # polkit authentication agent for the sway session
+	# polkitd, pkexec and the authentication agent are not listed here: they
+	# are desktop infrastructure rather than file-manager extras, so they live
+	# in PKGS_CORE. Keeping them here meant a core-only install had no polkit
+	# agent at all, and every GUI program that needs authorization (udisks2,
+	# pkexec, gvfs) failed to raise a dialog.
 	gvfs             # trash, network and mtp volumes
 	gvfs-backends
 	gvfs-fuse
@@ -987,6 +1034,17 @@ apt_install() {
 	apt_update_once
 	if ! apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confdef \
 		-o Dpkg::Options::=--force-confold "${need[@]}" >>"${LOG_FILE}" 2>&1; then
+		# A version conflict with a leftover sid runtime is recoverable: widen
+		# the pin for exactly those packages and try once more. Anything else
+		# (a genuinely missing package, no network) keeps the plain failure.
+		if apt_rescue_version_conflict "${LOG_FILE}" "${need[@]}"; then
+			ui_dim "  retrying with the widened pin"
+			if apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confdef \
+				-o Dpkg::Options::=--force-confold "${need[@]}" >>"${LOG_FILE}" 2>&1; then
+				ui_ok "${label}: done"
+				return 0
+			fi
+		fi
 		ui_err "apt could not install: ${need[*]}"
 		ui_dim "  see ${LOG_FILE}"
 		return 1
@@ -1061,17 +1119,134 @@ SWAYFX_URL="https://codeload.github.com/WillPower3309/swayfx/tar.gz/refs/tags/${
 #  A pin file keeps that promise. Packages matching libwlroots-0.20* and
 #  scenefx* prefer sid (990), everything else prefers trixie (900) and sid sits
 #  at 100 - the standard "sid is available but almost never chosen" setup.
+# ---------------------------------------------------------------------
+#  Rescue: a -dev package that cannot be installed because a newer runtime is
+#  already present
+# ---------------------------------------------------------------------
+#  A machine that once had the sid source enabled can keep the runtime libraries
+#  from it after the source is removed - libwayland 1.26 and libpango 1.58 are
+#  common leftovers. The matching -dev packages then come from trixie, where
+#  they still point at 1.23 and 1.56, and apt refuses the transaction:
+#
+#    libwayland-dev : Depends libwayland-cursor0 (= 1.23.1-3)
+#                     but 1.26.0-1 is to be installed
+#
+#  apt_install has no way out of that on its own: the pin that would let the
+#  newer -dev packages through is not there any more. This detects the shape of
+#  the failure and re-adds a narrow sid pin so the matching versions can come
+#  in.
+#
+#  Only the packages named in the error are widened, not the whole archive, and
+#  the usual priorities stay in place for everything else.
+apt_rescue_version_conflict() {
+	local log="$1"
+	shift
+	local -a want=("$@")
+
+	# The signature of a version conflict, as opposed to a network failure or a
+	# missing package name.
+	grep -qE "but .* is to be installed|is not going to be installed|held broken packages" \
+		"${log}" 2>/dev/null || return 1
+
+	ui_dim "  apt reports a version conflict; widening the sid pin for these packages"
+
+	# What the error names as already-present-but-too-new.
+	local -a pinned=()
+	local pkg
+	for pkg in $(grep -oE "Depends: [a-z0-9.+-]+" "${log}" 2>/dev/null |
+		awk '{print $2}' | sort -u); do
+		pinned+=("${pkg}")
+	done
+	for pkg in "${want[@]}"; do pinned+=("$(apt_cleanup_name "${pkg}")"); done
+	[[ ${#pinned[@]} -eq 0 ]] && return 1
+
+	if [[ ! -f "${SID_SOURCE}" ]]; then
+		cat >"${SID_SOURCE}" <<'EOF'
+# Added by the Sway Everforest installer (version-conflict rescue).
+deb http://deb.debian.org/debian sid main
+EOF
+		register_file "${SID_SOURCE}"
+		SID_SOURCE_ADDED=1
+	fi
+
+	# Rewrite the pin so the rescued packages and their -dev counterparts prefer
+	# sid. Everything else keeps the normal 900/100 split.
+	{
+		printf 'Package: *\nPin: release a=stable\nPin-Priority: 900\n\n'
+		printf 'Package: *\nPin: release a=unstable\nPin-Priority: 100\n\n'
+		# Naming a package that does not exist is harmless to apt but makes the
+		# pin confusing to read, so both halves are only added when the name
+		# actually exists in some configured suite.
+		local list=""
+		local add
+		for pkg in "${pinned[@]}"; do
+			[[ -n "${pkg}" ]] || continue
+			for add in "${pkg}" "${pkg%-dev}-dev" "${pkg}-dev"; do
+				# Collapse to one of the two real shapes.
+				case "${add}" in
+				*-dev-dev) continue ;;
+				esac
+				apt-cache show "${add}" >/dev/null 2>&1 || continue
+				case " ${list} " in
+				*" ${add} "*) continue ;;
+				esac
+				list="${list}${list:+ }${add}"
+			done
+		done
+		[[ -z "${list}" ]] && return 1
+		printf 'Package: %s\nPin: release a=unstable\nPin-Priority: 990\n' "${list}"
+	} >"${SID_PIN}" 2>/dev/null || return 1
+	register_file "${SID_PIN}"
+
+	APT_UPDATED=0
+	apt_update_once
+	return 0
+}
+
 SID_SOURCE="/etc/apt/sources.list.d/everforest-sid.list"
 SID_PIN="/etc/apt/preferences.d/everforest-sid.pin"
 
-# Set to 1 once the source is wanted; cleanup() removes it again if the build
-# never finished. Declared here so `set -u` is happy when they are read.
+# Track whether this run created the temporary sid source/pin files. They are
+# ALWAYS removed as soon as swayfx finishes building (and by cleanup() on any
+# early exit) so a subsequent `apt upgrade` can never pull sid packages.
 SID_SOURCE_ADDED="${SID_SOURCE_ADDED:-0}"
+SID_PIN_ADDED="${SID_PIN_ADDED:-0}"
 SWAYFX_INSTALLED="${SWAYFX_INSTALLED:-0}"
+
+sid_source_remove() {
+	local removed=0
+	if [[ ${SID_SOURCE_ADDED:-0} -eq 1 && -f "${SID_SOURCE}" ]]; then
+		rm -f "${SID_SOURCE}" 2>/dev/null || true
+		removed=1
+	elif [[ -f "${SID_SOURCE}" ]] && grep -q '^# Added by the Sway Everforest installer\.' "${SID_SOURCE}" 2>/dev/null; then
+		rm -f "${SID_SOURCE}" 2>/dev/null || true
+		removed=1
+	fi
+	if [[ ${SID_PIN_ADDED:-0} -eq 1 && -f "${SID_PIN}" ]]; then
+		rm -f "${SID_PIN}" 2>/dev/null || true
+		removed=1
+	elif [[ -f "${SID_PIN}" ]] && grep -q '^# Added by the Sway Everforest installer\.' "${SID_PIN}" 2>/dev/null; then
+		rm -f "${SID_PIN}" 2>/dev/null || true
+		removed=1
+	fi
+	SID_SOURCE_ADDED=0
+	SID_PIN_ADDED=0
+
+	if [[ ${removed} -eq 1 ]]; then
+		ui_dim "  removed temporary sid apt source and pin"
+		APT_UPDATED=0
+		if command -v timeout >/dev/null 2>&1; then
+			timeout 120 apt-get update -qq >>"${LOG_FILE}" 2>&1 || true
+		else
+			apt-get update -qq >>"${LOG_FILE}" 2>&1 || true
+		fi
+	fi
+	return 0
+}
 
 sid_source_ensure() {
 	if [[ ${OPT_DRY_RUN} -eq 1 ]]; then
-		ui_dim "would add a pinned sid source for the wlroots/scenefx headers"
+		ui_dim "would add a temporary pinned sid source for the wlroots/scenefx headers"
 		return 0
 	fi
 
@@ -1080,7 +1255,7 @@ sid_source_ensure() {
 		return 0
 	fi
 
-	ui_step "adding a pinned sid source for the swayfx build headers"
+	ui_step "adding a temporary pinned sid source for the swayfx build headers"
 
 	if [[ ! -f "${SID_SOURCE}" ]]; then
 		# https, not http: the mirrors time out over plain http on some
@@ -1088,14 +1263,10 @@ sid_source_ensure() {
 		cat >"${SID_SOURCE}" <<'EOF'
 # Added by the Sway Everforest installer.
 #
-# Only the wlroots 0.20 and scenefx 0.5 development packages are taken from
-# sid; the pin file below makes sure nothing else is. Delete this file and the
-# pin to return to a pure trixie system.
+# Temporary source used only while building swayfx; removed automatically once
+# the build completes.
 deb https://deb.debian.org/debian sid main
 EOF
-		register_file "${SID_SOURCE}"
-		# Only a file this run created may be removed by cleanup(). A source the
-		# user already had must survive a failed install.
 		SID_SOURCE_ADDED=1
 	fi
 
@@ -1103,10 +1274,14 @@ EOF
 		cat >"${SID_PIN}" <<'EOF'
 # Added by the Sway Everforest installer.
 #
-# trixie wins by default (900), sid is available but almost never selected
-# (100), and only the two packages swayfx needs prefer sid (990).
+# Temporary pin used only while building swayfx; removed automatically once
+# the build completes.
 Package: *
 Pin: release a=stable
+Pin-Priority: 900
+
+Package: *
+Pin: release n=trixie
 Pin-Priority: 900
 
 Package: *
@@ -1117,7 +1292,7 @@ Package: libwlroots-0.20* scenefx* libscenefx*
 Pin: release a=unstable
 Pin-Priority: 990
 EOF
-		register_file "${SID_PIN}"
+		SID_PIN_ADDED=1
 	fi
 
 	# Force a refresh even if apt-get update already ran earlier in this
@@ -1278,6 +1453,8 @@ swayfx_present() {
 swayfx_install() {
 	if swayfx_present; then
 		ui_dim "swayfx already installed ($(sway --version 2>/dev/null | head -1))"
+		# Clean up any leftover everforest-sid source from an earlier install.
+		[[ ${OPT_DRY_RUN} -eq 1 ]] || sid_source_remove
 		return 0
 	fi
 
@@ -1388,8 +1565,10 @@ swayfx_install() {
 	apt-mark hold sway >>"${LOG_FILE}" 2>&1 || true
 
 	# The compiler and headers have done their job; drop them so the machine is
-	# not left with a toolchain it never asked for.
+	# not left with a toolchain it never asked for, then remove the temporary
+	# sid apt source and refresh package lists so `apt upgrade` stays on stable.
 	swayfx_build_deps_remove
+	sid_source_remove
 
 	SWAYFX_INSTALLED=1
 	ui_ok "swayfx ${SWAYFX_VERSION} installed over /usr/bin/sway"
@@ -2721,8 +2900,26 @@ mode resize {
 }
 
 ### Autostart
-exec_always --no-startup-id dbus-update-activation-environment --systemd WAYLAND_DISPLAY SWAYSOCK XDG_CURRENT_DESKTOP=sway
-exec --no-startup-id lxpolkit
+exec_always --no-startup-id sh -c 'dbus-update-activation-environment --systemd DISPLAY WAYLAND_DISPLAY SWAYSOCK XDG_CURRENT_DESKTOP=sway XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=sway GDK_BACKEND QT_QPA_PLATFORM; systemctl --user import-environment DISPLAY WAYLAND_DISPLAY SWAYSOCK XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP GDK_BACKEND QT_QPA_PLATFORM 2>/dev/null || true'
+# Polkit authentication agent.
+#
+# This is what makes pkexec, udisks2 and gvfs raise the "authentication
+# required" dialog instead of failing silently, so it has to be running for the
+# whole session.
+#
+# The agent binary is exec'd directly rather than through the mate-polkit
+# wrapper. That wrapper is a two-line shell script that starts the real agent
+# with `&` and exits immediately, so `exec mate-polkit` would replace this
+# shell with a script that dies at once - leaving the agent as an orphan whose
+# lifetime nothing tracks. Exec'ing the binary keeps the process tree honest.
+#
+# Two paths are tried because mate-polkit-bin installs the wrapper under
+# /usr/bin while the agent itself lives under /usr/libexec on Debian, and
+# /usr/lib/<triplet>/polkit-mate is where other distributions put it.
+#
+# pgrep guards the whole thing under exec_always: a `swaymsg reload` re-runs
+# this line, and without the guard every reload would stack another agent.
+exec_always --no-startup-id sh -c 'pgrep -f "[p]olkit-mate-authentication-agent-1" >/dev/null 2>&1 && exit 0; for p in /usr/libexec/polkit-mate-authentication-agent-1 /usr/lib/*/polkit-mate/polkit-mate-authentication-agent-1; do [ -x "$p" ] && exec "$p"; done; command -v mate-polkit >/dev/null 2>&1 && exec mate-polkit'
 exec --no-startup-id mako
 # Mirror notification bodies into a log, so the history menu can show what a
 # notification said. mako keeps only summary/app/urgency; the body is carried
@@ -2825,6 +3022,7 @@ layer_effects wofi blur enable, blur_xray disable
 # frost. Floating at output size keeps the alpha path intact - the same pixels
 # then blend against the windows behind them, which is what the blur picks up.
 for_window [app_id="sway-everforest-powermenu-ui"] floating enable, border none, blur on
+for_window [app_id="polkit-mate-authentication-agent-1"] floating enable, sticky enable
 for_window [app_id="fcitx5-config-qt"] blur on
 for_window [app_id="nm-connection-editor"] blur on
 for_window [class="nm-connection-editor"] blur on
@@ -2844,15 +3042,30 @@ for_window [class="nm-connection-editor"] blur on
 
 ### XWayland
 #
-# Disabled deliberately. Every program this rice starts is a native Wayland
-# client - foot, wofi, pcmanfm, grim/slurp/swappy, mako, swaylock, swaybg, the
-# C bar, and Firefox via MOZ_ENABLE_WAYLAND=1 - so nothing ever connects to
-# Xwayland, and it only costs memory: measured at 46 MB PSS, roughly a quarter
-# of the whole session's baseline.
+# Off. Every program this rice starts is a native Wayland client - foot, wofi,
+# pcmanfm, grim/slurp/swappy, mako, swaylock, swaybg, the C bar, and Firefox via
+# MOZ_ENABLE_WAYLAND=1 - so nothing legitimately connects to Xwayland.
 #
-# The trade-off is that a stray X11 program will fail with "cannot open
-# display". If that ever happens, delete this line (or set it to `enable`) and
-# restart the session; nothing else depends on it.
+# `xwayland enable` was tried in the hope of keeping pkexec authorization
+# working for X11 root tools (gparted, synaptic, timeshift). Two things ruled it
+# out:
+#
+#   * it is not lazy. swayfx starts Xwayland about two seconds into the session
+#     whether or not a client ever connects: measured 86.7 MB RSS with
+#     /tmp/.X11-unix/ empty. The comment claiming "0 MB until a client connects"
+#     was wrong.
+#
+#   * it does not actually fix pkexec. pkexec deliberately drops the
+#     environment, and the allow_gui annotation only whitelists $DISPLAY and
+#     $XAUTHORITY - there is no Wayland equivalent. A root GUI program under a
+#     pure Wayland session cannot reach either backend, so the dialog still
+#     fails; the only way around it is editing the polkit action files, which
+#     opens a real security hole ($XAUTHORITY lets a process inject events into
+#     other windows).
+#
+# Root X11 tools therefore have to be started from a terminal with sudo, where
+# the environment is complete. That is a smaller loss than a quarter of the
+# session's memory.
 xwayland disable
 SWAYCONF
 	# The blur block is always written: swayfx is a hard requirement of this
@@ -2974,11 +3187,27 @@ PCMANFM
 
 write_foot() {
 	local dir="${HOME_DIR}/.config/foot"
+	# foot 1.24+ renamed [colors] to [colors-dark] / [colors-light] and rejects
+	# or warns on [colors], while Debian 13's foot 1.21 only accepts [colors].
+	# Probe the installed binary directly so the config matches either version.
+	local colors_section="colors"
+	if have foot; then
+		local probe
+		probe="$(mktemp)"
+		printf '[colors-dark]\nbackground=000000\n' >"${probe}"
+		if foot --check-config -c "${probe}" >/dev/null 2>&1; then
+			colors_section="colors-dark"
+		fi
+		rm -f "${probe}"
+	fi
+
 	# foot reads the background alpha from the colour itself, so transparency
 	# needs no compositor effect. Option placement matters: every key has one
 	# valid section, and a misplaced one makes foot print a config error on
-	# every start (alpha belongs under [colors], lines under [scrollback]).
-	install_user_file "${dir}/foot.ini" 644 <<'FOOT'
+	# every start (alpha belongs under [colors]/[colors-dark], lines under [scrollback]).
+	local tmp
+	tmp="$(mktemp)"
+	sed "s|@COLORS_SECTION@|${colors_section}|g" >"${tmp}" <<'FOOT'
 # foot - Everforest (dark)
 
 [main]
@@ -3037,7 +3266,7 @@ launch=xdg-open ${url}
 # The compositor draws the frame; foot's own title bar is not wanted.
 preferred=server
 
-[colors]
+[@COLORS_SECTION@]
 # Matches the i3 rice's terminal exactly: st is built with ST_ALPHA=78, and
 # foot's `alpha` is the same quantity (opacity, 1.0 = solid), so both
 # terminals let the same amount of wallpaper through.
@@ -3067,6 +3296,8 @@ clipboard-paste=Control+Shift+v
 primary-paste=Shift+Insert
 spawn-terminal=Control+Shift+n
 FOOT
+	install_user_file "${dir}/foot.ini" 644 <"${tmp}"
+	rm -f "${tmp}"
 
 	foot_hide_extra_entries
 }
@@ -3413,7 +3644,45 @@ dotfiles_install() {
 		write_pcmanfm
 	fi
 	chown_user "${HOME_DIR}/.config"
+
+	# Trim the resident daemons this desktop never asks for.
+	trim_unneeded_daemons
+
 	ui_ok "dotfiles written to ${HOME_DIR}/.config"
+}
+
+# Disable services that cost RAM and are not used by this desktop.
+#
+# cups-browsed is pulled in as a Recommends of cups-daemon and sits at ~16 MB
+# resident for the whole session. It exists to discover *network* printers
+# automatically; a machine with no shared printer gets nothing from it, and a
+# locally attached one is still handled by cupsd itself. Anyone who later needs
+# network discovery can re-enable it with one systemctl call, which the message
+# says.
+#
+# Nothing here is removed - the packages stay installed, so this is reversible
+# without a download.
+trim_unneeded_daemons() {
+	[[ ${OPT_DRY_RUN} -eq 1 ]] && {
+		ui_dim "would disable cups-browsed (network printer auto-discovery)"
+		return 0
+	}
+
+	local disabled=0 svc
+	for svc in cups-browsed; do
+		systemctl list-unit-files "${svc}.service" >/dev/null 2>&1 || continue
+		systemctl is-enabled "${svc}.service" >/dev/null 2>&1 || continue
+		if systemctl disable --now "${svc}.service" >>"${LOG_FILE}" 2>&1; then
+			disabled=$((disabled + 1))
+		fi
+	done
+
+	if [[ ${disabled} -gt 0 ]]; then
+		ui_ok "disabled ${disabled} unused service(s) (cups-browsed: -16 MB)"
+		ui_dim "  re-enable network printer discovery with:"
+		ui_dim "    sudo systemctl enable --now cups-browsed"
+	fi
+	return 0
 }
 
 # ---------------------------------------------------------------------
@@ -6131,14 +6400,14 @@ export XDG_CURRENT_DESKTOP=sway
 export XDG_SESSION_TYPE=wayland
 export XDG_SESSION_DESKTOP=sway
 export MOZ_ENABLE_WAYLAND=1
-export QT_QPA_PLATFORM=wayland
+export QT_QPA_PLATFORM="wayland;xcb"
 export QT_WAYLAND_DISABLE_WINDOWDECORATION=1
 export _JAVA_AWT_WM_NONREPARENTING=1
 export SDL_VIDEODRIVER=wayland
 export CLUTTER_BACKEND=wayland
 export ELM_DISPLAY=wl
 export ECORE_EVAS_ENGINE=wayland_shm
-export GDK_BACKEND=wayland
+export GDK_BACKEND="wayland,x11"
 
 # A logind session gives us /run/user/<uid>. If pam_systemd did not run (for
 # example because libpam-systemd was never installed), that directory does
@@ -6176,8 +6445,20 @@ if [ ! -e /run/systemd/seats ] && [ -z "${SEATD_SOCK:-}" ] && \
 	say "warning: no logind seats and no seatd socket; sway may not start"
 fi
 
-say "starting sway (XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR})"
+# Reuse the systemd user session bus (/run/user/<uid>/bus from dbus-user-session)
+# whenever it exists. Wrapping sway unconditionally in dbus-run-session spawns a
+# second isolated session bus, which causes `dbus-update-activation-environment
+# --systemd` to fail and leaves systemd --user / portals / Polkit-triggered
+# helpers without WAYLAND_DISPLAY or SWAYSOCK.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+	export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+fi
 
+say "starting sway (XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}, DBUS=${DBUS_SESSION_BUS_ADDRESS:-dbus-run-session})"
+
+if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+	exec /usr/bin/sway >>"${LOG}" 2>&1
+fi
 if [ -x /usr/bin/dbus-run-session ]; then
 	exec /usr/bin/dbus-run-session -- /usr/bin/sway >>"${LOG}" 2>&1
 fi
@@ -6544,6 +6825,16 @@ uninstall_remove_swayfx() {
 	# A backup left by an older version of this installer is of no use now that
 	# the package is removed outright rather than reverted.
 	rm -f "${STATE_DIR}/sway.distro" 2>/dev/null || true
+
+	# Clean up any leftover temporary sid apt source/pin from older installs.
+	if [[ -f "${SID_SOURCE:-/etc/apt/sources.list.d/everforest-sid.list}" ]] &&
+		grep -q '^# Added by the Sway Everforest installer\.' "${SID_SOURCE:-/etc/apt/sources.list.d/everforest-sid.list}" 2>/dev/null; then
+		rm -f "${SID_SOURCE:-/etc/apt/sources.list.d/everforest-sid.list}" 2>/dev/null || true
+	fi
+	if [[ -f "${SID_PIN:-/etc/apt/preferences.d/everforest-sid.pin}" ]] &&
+		grep -q '^# Added by the Sway Everforest installer\.' "${SID_PIN:-/etc/apt/preferences.d/everforest-sid.pin}" 2>/dev/null; then
+		rm -f "${SID_PIN:-/etc/apt/preferences.d/everforest-sid.pin}" 2>/dev/null || true
+	fi
 
 	return 0
 }
@@ -7048,6 +7339,10 @@ OPTIONS
   -n, --dry-run           show what would be done, change nothing
       --no-tui            never ask questions (same as a non-interactive run)
       --opacity LEVEL     bar transparency: solid (default), soft, clear
+      --soft LIST         optional software without the TUI, as the same
+                          numbers that page shows: 1 Zen, 2 VLC, 3 OBS,
+                          4 Fcitx5, 5 on-screen keyboard.
+                          e.g. --soft 145   (also: all, none)
       --no-apt-update     do not refresh the package lists
 
   Skip one component:
@@ -7097,7 +7392,7 @@ EOF
 
 list_components() {
 	cat <<EOF
-core     sway foot wofi swaybg swayidle swaylock mako xwayland
+core     sway foot wofi swaybg swayidle swaylock mako
 apps     pcmanfm gvfs btop fastfetch pavucontrol network-manager-gnome
          imv nomacs mpv
          wlogout swappy cliphist
@@ -7133,6 +7428,8 @@ parse_args() {
 		--no-sddm) SDDM=0 ;;
 		--opacity) shift; BAR_OPACITY="${1:-solid}" ;;
 		--opacity=*) BAR_OPACITY="${1#*=}" ;;
+		--soft) shift; soft_select "${1:-}" ;;
+		--soft=*) soft_select "${1#*=}" ;;
 		--only-sddm) CORE=0 APPS=0 GTK_THEME=0 ICONS=0 WALLPAPER=0 SESSION=0 SHELLFX=0 DOTS=0 SDDM=1 ;;
 		--no-core) CORE=0 ;;
 		--only-dots) CORE=0 APPS=0 GTK_THEME=0 ICONS=0 WALLPAPER=0 SESSION=0 SHELLFX=0 SDDM=0 DOTS=1 ;;
@@ -7373,6 +7670,16 @@ validate_install() {
 			ui_ok "PulseAudio bridge present (pipewire-pulse)"
 		else
 			ui_err "pipewire-pulse is missing: the volume control will not connect"
+			ok=0
+		fi
+	fi
+
+	if [[ -f "${HOME_DIR}/.config/foot/foot.ini" ]] && have foot; then
+		if runuser -u "${TARGET_USER}" -- env XDG_RUNTIME_DIR=/tmp \
+			foot --check-config -c "${HOME_DIR}/.config/foot/foot.ini" >/dev/null 2>&1; then
+			ui_ok "foot config is valid"
+		else
+			ui_err "foot reported configuration errors in ${HOME_DIR}/.config/foot/foot.ini"
 			ok=0
 		fi
 	fi

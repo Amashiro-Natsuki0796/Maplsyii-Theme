@@ -38,6 +38,16 @@ uninstall_remove_swayfx() {
 	# the package is removed outright rather than reverted.
 	rm -f "${STATE_DIR}/sway.distro" 2>/dev/null || true
 
+	# Clean up any leftover temporary sid apt source/pin from older installs.
+	if [[ -f "${SID_SOURCE:-/etc/apt/sources.list.d/everforest-sid.list}" ]] &&
+		grep -q '^# Added by the Sway Everforest installer\.' "${SID_SOURCE:-/etc/apt/sources.list.d/everforest-sid.list}" 2>/dev/null; then
+		rm -f "${SID_SOURCE:-/etc/apt/sources.list.d/everforest-sid.list}" 2>/dev/null || true
+	fi
+	if [[ -f "${SID_PIN:-/etc/apt/preferences.d/everforest-sid.pin}" ]] &&
+		grep -q '^# Added by the Sway Everforest installer\.' "${SID_PIN:-/etc/apt/preferences.d/everforest-sid.pin}" 2>/dev/null; then
+		rm -f "${SID_PIN:-/etc/apt/preferences.d/everforest-sid.pin}" 2>/dev/null || true
+	fi
+
 	return 0
 }
 

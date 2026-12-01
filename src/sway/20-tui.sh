@@ -335,6 +335,52 @@ tui_summary() {
 #  Third page: extra software
 # ---------------------------------------------------------------------
 #  OPT keys for the optional applications. Each entry is "key|label|hint".
+# Non-interactive selection of the optional software page.
+#
+# The TUI needs a real terminal, so an unattended install (ssh without a pty,
+# CI, or `--yes`) could not choose these at all - the only way was to edit the
+# script. This maps the same 1-based numbers the TUI shows onto the switches.
+#
+#   --soft 145      Zen, Fcitx5, on-screen keyboard
+#   --soft all      everything
+#   --soft none     clear the selection
+#
+# An empty argument leaves the current selection alone, which is what a bare
+# `--soft` should mean rather than silently clearing everything.
+soft_select() {
+	local spec="$1" i k
+	[[ -z "${spec}" ]] && return 0
+
+	local -a keys=( zennb vlc obs fcitx osk )
+	local -a vars=( SOFT_ZENNB SOFT_VLC SOFT_OBS SOFT_FCITX SOFT_OSK )
+
+	case "${spec}" in
+	all)
+		for i in "${!keys[@]}"; do printf -v "${vars[$i]}" 1; done
+		return 0
+		;;
+	none)
+		for i in "${!keys[@]}"; do printf -v "${vars[$i]}" 0; done
+		return 0
+		;;
+	esac
+
+	# Digits and commas only: "145", "1,4,5" and "1 4 5" all work.
+	local digits
+	digits="$(printf '%s' "${spec}" | tr -cd '0-9')"
+	if [[ -z "${digits}" ]]; then
+		die "invalid --soft '${spec}' (use digits 1-5, all, or none)"
+	fi
+	for ((i = 0; i < ${#digits}; i++)); do
+		local n="${digits:$i:1}"
+		if [[ "${n}" == "0" || "${n}" -gt ${#keys[@]} ]]; then
+			die "invalid --soft '${spec}': there is no option ${n} (1-${#keys[@]})"
+		fi
+		printf -v "${vars[$((n - 1))]}" 1
+	done
+	return 0
+}
+
 OPT_SOFT_KEYS=( zennb vlc obs fcitx osk )
 SOFT_ZENNB=0
 SOFT_VLC=0

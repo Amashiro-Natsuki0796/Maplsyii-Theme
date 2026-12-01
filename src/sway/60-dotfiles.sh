@@ -160,8 +160,26 @@ mode resize {
 }
 
 ### Autostart
-exec_always --no-startup-id dbus-update-activation-environment --systemd WAYLAND_DISPLAY SWAYSOCK XDG_CURRENT_DESKTOP=sway
-exec --no-startup-id lxpolkit
+exec_always --no-startup-id sh -c 'dbus-update-activation-environment --systemd DISPLAY WAYLAND_DISPLAY SWAYSOCK XDG_CURRENT_DESKTOP=sway XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=sway GDK_BACKEND QT_QPA_PLATFORM; systemctl --user import-environment DISPLAY WAYLAND_DISPLAY SWAYSOCK XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP GDK_BACKEND QT_QPA_PLATFORM 2>/dev/null || true'
+# Polkit authentication agent.
+#
+# This is what makes pkexec, udisks2 and gvfs raise the "authentication
+# required" dialog instead of failing silently, so it has to be running for the
+# whole session.
+#
+# The agent binary is exec'd directly rather than through the mate-polkit
+# wrapper. That wrapper is a two-line shell script that starts the real agent
+# with `&` and exits immediately, so `exec mate-polkit` would replace this
+# shell with a script that dies at once - leaving the agent as an orphan whose
+# lifetime nothing tracks. Exec'ing the binary keeps the process tree honest.
+#
+# Two paths are tried because mate-polkit-bin installs the wrapper under
+# /usr/bin while the agent itself lives under /usr/libexec on Debian, and
+# /usr/lib/<triplet>/polkit-mate is where other distributions put it.
+#
+# pgrep guards the whole thing under exec_always: a `swaymsg reload` re-runs
+# this line, and without the guard every reload would stack another agent.
+exec_always --no-startup-id sh -c 'pgrep -f "[p]olkit-mate-authentication-agent-1" >/dev/null 2>&1 && exit 0; for p in /usr/libexec/polkit-mate-authentication-agent-1 /usr/lib/*/polkit-mate/polkit-mate-authentication-agent-1; do [ -x "$p" ] && exec "$p"; done; command -v mate-polkit >/dev/null 2>&1 && exec mate-polkit'
 exec --no-startup-id mako
 # Mirror notification bodies into a log, so the history menu can show what a
 # notification said. mako keeps only summary/app/urgency; the body is carried
@@ -264,6 +282,7 @@ layer_effects wofi blur enable, blur_xray disable
 # frost. Floating at output size keeps the alpha path intact - the same pixels
 # then blend against the windows behind them, which is what the blur picks up.
 for_window [app_id="sway-everforest-powermenu-ui"] floating enable, border none, blur on
+for_window [app_id="polkit-mate-authentication-agent-1"] floating enable, sticky enable
 for_window [app_id="fcitx5-config-qt"] blur on
 for_window [app_id="nm-connection-editor"] blur on
 for_window [class="nm-connection-editor"] blur on
@@ -283,15 +302,30 @@ for_window [class="nm-connection-editor"] blur on
 
 ### XWayland
 #
-# Disabled deliberately. Every program this rice starts is a native Wayland
-# client - foot, wofi, pcmanfm, grim/slurp/swappy, mako, swaylock, swaybg, the
-# C bar, and Firefox via MOZ_ENABLE_WAYLAND=1 - so nothing ever connects to
-# Xwayland, and it only costs memory: measured at 46 MB PSS, roughly a quarter
-# of the whole session's baseline.
+# Off. Every program this rice starts is a native Wayland client - foot, wofi,
+# pcmanfm, grim/slurp/swappy, mako, swaylock, swaybg, the C bar, and Firefox via
+# MOZ_ENABLE_WAYLAND=1 - so nothing legitimately connects to Xwayland.
 #
-# The trade-off is that a stray X11 program will fail with "cannot open
-# display". If that ever happens, delete this line (or set it to `enable`) and
-# restart the session; nothing else depends on it.
+# `xwayland enable` was tried in the hope of keeping pkexec authorization
+# working for X11 root tools (gparted, synaptic, timeshift). Two things ruled it
+# out:
+#
+#   * it is not lazy. swayfx starts Xwayland about two seconds into the session
+#     whether or not a client ever connects: measured 86.7 MB RSS with
+#     /tmp/.X11-unix/ empty. The comment claiming "0 MB until a client connects"
+#     was wrong.
+#
+#   * it does not actually fix pkexec. pkexec deliberately drops the
+#     environment, and the allow_gui annotation only whitelists $DISPLAY and
+#     $XAUTHORITY - there is no Wayland equivalent. A root GUI program under a
+#     pure Wayland session cannot reach either backend, so the dialog still
+#     fails; the only way around it is editing the polkit action files, which
+#     opens a real security hole ($XAUTHORITY lets a process inject events into
+#     other windows).
+#
+# Root X11 tools therefore have to be started from a terminal with sudo, where
+# the environment is complete. That is a smaller loss than a quarter of the
+# session's memory.
 xwayland disable
 SWAYCONF
 	# The blur block is always written: swayfx is a hard requirement of this
@@ -413,11 +447,27 @@ PCMANFM
 
 write_foot() {
 	local dir="${HOME_DIR}/.config/foot"
+	# foot 1.24+ renamed [colors] to [colors-dark] / [colors-light] and rejects
+	# or warns on [colors], while Debian 13's foot 1.21 only accepts [colors].
+	# Probe the installed binary directly so the config matches either version.
+	local colors_section="colors"
+	if have foot; then
+		local probe
+		probe="$(mktemp)"
+		printf '[colors-dark]\nbackground=000000\n' >"${probe}"
+		if foot --check-config -c "${probe}" >/dev/null 2>&1; then
+			colors_section="colors-dark"
+		fi
+		rm -f "${probe}"
+	fi
+
 	# foot reads the background alpha from the colour itself, so transparency
 	# needs no compositor effect. Option placement matters: every key has one
 	# valid section, and a misplaced one makes foot print a config error on
-	# every start (alpha belongs under [colors], lines under [scrollback]).
-	install_user_file "${dir}/foot.ini" 644 <<'FOOT'
+	# every start (alpha belongs under [colors]/[colors-dark], lines under [scrollback]).
+	local tmp
+	tmp="$(mktemp)"
+	sed "s|@COLORS_SECTION@|${colors_section}|g" >"${tmp}" <<'FOOT'
 # foot - Everforest (dark)
 
 [main]
@@ -476,7 +526,7 @@ launch=xdg-open ${url}
 # The compositor draws the frame; foot's own title bar is not wanted.
 preferred=server
 
-[colors]
+[@COLORS_SECTION@]
 # Matches the i3 rice's terminal exactly: st is built with ST_ALPHA=78, and
 # foot's `alpha` is the same quantity (opacity, 1.0 = solid), so both
 # terminals let the same amount of wallpaper through.
@@ -506,6 +556,8 @@ clipboard-paste=Control+Shift+v
 primary-paste=Shift+Insert
 spawn-terminal=Control+Shift+n
 FOOT
+	install_user_file "${dir}/foot.ini" 644 <"${tmp}"
+	rm -f "${tmp}"
 
 	foot_hide_extra_entries
 }
@@ -852,7 +904,45 @@ dotfiles_install() {
 		write_pcmanfm
 	fi
 	chown_user "${HOME_DIR}/.config"
+
+	# Trim the resident daemons this desktop never asks for.
+	trim_unneeded_daemons
+
 	ui_ok "dotfiles written to ${HOME_DIR}/.config"
+}
+
+# Disable services that cost RAM and are not used by this desktop.
+#
+# cups-browsed is pulled in as a Recommends of cups-daemon and sits at ~16 MB
+# resident for the whole session. It exists to discover *network* printers
+# automatically; a machine with no shared printer gets nothing from it, and a
+# locally attached one is still handled by cupsd itself. Anyone who later needs
+# network discovery can re-enable it with one systemctl call, which the message
+# says.
+#
+# Nothing here is removed - the packages stay installed, so this is reversible
+# without a download.
+trim_unneeded_daemons() {
+	[[ ${OPT_DRY_RUN} -eq 1 ]] && {
+		ui_dim "would disable cups-browsed (network printer auto-discovery)"
+		return 0
+	}
+
+	local disabled=0 svc
+	for svc in cups-browsed; do
+		systemctl list-unit-files "${svc}.service" >/dev/null 2>&1 || continue
+		systemctl is-enabled "${svc}.service" >/dev/null 2>&1 || continue
+		if systemctl disable --now "${svc}.service" >>"${LOG_FILE}" 2>&1; then
+			disabled=$((disabled + 1))
+		fi
+	done
+
+	if [[ ${disabled} -gt 0 ]]; then
+		ui_ok "disabled ${disabled} unused service(s) (cups-browsed: -16 MB)"
+		ui_dim "  re-enable network printer discovery with:"
+		ui_dim "    sudo systemctl enable --now cups-browsed"
+	fi
+	return 0
 }
 
 # ---------------------------------------------------------------------

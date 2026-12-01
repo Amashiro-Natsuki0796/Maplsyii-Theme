@@ -30,6 +30,10 @@ OPTIONS
   -n, --dry-run           show what would be done, change nothing
       --no-tui            never ask questions (same as a non-interactive run)
       --opacity LEVEL     bar transparency: solid (default), soft, clear
+      --soft LIST         optional software without the TUI, as the same
+                          numbers that page shows: 1 Zen, 2 VLC, 3 OBS,
+                          4 Fcitx5, 5 on-screen keyboard.
+                          e.g. --soft 145   (also: all, none)
       --no-apt-update     do not refresh the package lists
 
   Skip one component:
@@ -79,7 +83,7 @@ EOF
 
 list_components() {
 	cat <<EOF
-core     sway foot wofi swaybg swayidle swaylock mako xwayland
+core     sway foot wofi swaybg swayidle swaylock mako
 apps     pcmanfm gvfs btop fastfetch pavucontrol network-manager-gnome
          imv nomacs mpv
          wlogout swappy cliphist
@@ -115,6 +119,8 @@ parse_args() {
 		--no-sddm) SDDM=0 ;;
 		--opacity) shift; BAR_OPACITY="${1:-solid}" ;;
 		--opacity=*) BAR_OPACITY="${1#*=}" ;;
+		--soft) shift; soft_select "${1:-}" ;;
+		--soft=*) soft_select "${1#*=}" ;;
 		--only-sddm) CORE=0 APPS=0 GTK_THEME=0 ICONS=0 WALLPAPER=0 SESSION=0 SHELLFX=0 DOTS=0 SDDM=1 ;;
 		--no-core) CORE=0 ;;
 		--only-dots) CORE=0 APPS=0 GTK_THEME=0 ICONS=0 WALLPAPER=0 SESSION=0 SHELLFX=0 SDDM=0 DOTS=1 ;;
@@ -355,6 +361,16 @@ validate_install() {
 			ui_ok "PulseAudio bridge present (pipewire-pulse)"
 		else
 			ui_err "pipewire-pulse is missing: the volume control will not connect"
+			ok=0
+		fi
+	fi
+
+	if [[ -f "${HOME_DIR}/.config/foot/foot.ini" ]] && have foot; then
+		if runuser -u "${TARGET_USER}" -- env XDG_RUNTIME_DIR=/tmp \
+			foot --check-config -c "${HOME_DIR}/.config/foot/foot.ini" >/dev/null 2>&1; then
+			ui_ok "foot config is valid"
+		else
+			ui_err "foot reported configuration errors in ${HOME_DIR}/.config/foot/foot.ini"
 			ok=0
 		fi
 	fi

@@ -267,14 +267,14 @@ export XDG_CURRENT_DESKTOP=sway
 export XDG_SESSION_TYPE=wayland
 export XDG_SESSION_DESKTOP=sway
 export MOZ_ENABLE_WAYLAND=1
-export QT_QPA_PLATFORM=wayland
+export QT_QPA_PLATFORM="wayland;xcb"
 export QT_WAYLAND_DISABLE_WINDOWDECORATION=1
 export _JAVA_AWT_WM_NONREPARENTING=1
 export SDL_VIDEODRIVER=wayland
 export CLUTTER_BACKEND=wayland
 export ELM_DISPLAY=wl
 export ECORE_EVAS_ENGINE=wayland_shm
-export GDK_BACKEND=wayland
+export GDK_BACKEND="wayland,x11"
 
 # A logind session gives us /run/user/<uid>. If pam_systemd did not run (for
 # example because libpam-systemd was never installed), that directory does
@@ -312,8 +312,20 @@ if [ ! -e /run/systemd/seats ] && [ -z "${SEATD_SOCK:-}" ] && \
 	say "warning: no logind seats and no seatd socket; sway may not start"
 fi
 
-say "starting sway (XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR})"
+# Reuse the systemd user session bus (/run/user/<uid>/bus from dbus-user-session)
+# whenever it exists. Wrapping sway unconditionally in dbus-run-session spawns a
+# second isolated session bus, which causes `dbus-update-activation-environment
+# --systemd` to fail and leaves systemd --user / portals / Polkit-triggered
+# helpers without WAYLAND_DISPLAY or SWAYSOCK.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+	export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+fi
 
+say "starting sway (XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}, DBUS=${DBUS_SESSION_BUS_ADDRESS:-dbus-run-session})"
+
+if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+	exec /usr/bin/sway >>"${LOG}" 2>&1
+fi
 if [ -x /usr/bin/dbus-run-session ]; then
 	exec /usr/bin/dbus-run-session -- /usr/bin/sway >>"${LOG}" 2>&1
 fi
